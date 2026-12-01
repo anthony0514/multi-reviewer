@@ -1,0 +1,991 @@
+"""multi-reviewer: several people edit YOLO labels of the same image folders through a browser.
+
+Folders (always next to this repository, created when missing):
+    images/<top>/<sub>/<image>.jpg          images to label (sub folders such as subcam/ are included)
+    images/<top>/<sub>/<image>.txt          YOLO label of that image - everyone's boxes in ONE file
+    images/<top>/<sub>/classes.txt          class order of the YOLO indexes in that folder
+    images/<top>/<sub>/frames.csv           (optional) offsets written by the old extraction tool
+    logs/<top>/<sub>/edits.jsonl            who changed what, one line per edit (also: who drew each box)
+
+Run:  python src/reviewer.py [--port 8765] [--host 0.0.0.0]
+Everyone logs in with a name + the password in ~/.c1_review/password.txt (or C1_REVIEW_KEY / --key).
+Python standard library only.
+"""
+import argparse, csv, hashlib, hmac, json, os, re, secrets, threading, time, unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+BASE = Path(__file__).resolve().parent.parent
+IMAGES = BASE / 'images'
+LOGS = BASE / 'logs'
+TOOL_DIR = Path(__file__).resolve().parent
+CONF = Path.home() / '.c1_review'
+KEY_FILE = CONF / 'password.txt'
+SESSIONS_FILE = CONF / 'sessions.json'
+IMG_EXT = ('.jpg', '.jpeg', '.png')
+SKIP_DIRS = {'sensor'}            # sub folders of a frame folder that hold no images to label
+MAX_BOXES = 500
+APP = {'key': '', 'allow_hosts': (), 'allow_funnel': False}
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def safe_name(s):
+    """Labeler name -> safe text (Korean kept). NFC: macOS gives decomposed Korean, which would look like another name."""
+    s = unicodedata.normalize('NFC', s or '')
+    return re.sub(r'[^\w.-]+', '_', s.strip()).strip('._')[:40]
+
+
+def default_key():
+    if os.environ.get('C1_REVIEW_KEY') is not None:
+        return os.environ['C1_REVIEW_KEY']
+    try:
+        return KEY_FILE.read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
+
+
+# ---------------- classes ----------------
+_DEFAULT_CLASSES = [  # road surface defects (1차 라벨링 10 classes, FHWA LTPP)
+    {'id': 'pothole', 'ko': '포트홀', 'color': '#ff4081'},
+    {'id': 'longitudinal_crack', 'ko': '종방향 균열', 'color': '#ff5252'},
+    {'id': 'transverse_crack', 'ko': '횡방향 균열', 'color': '#ffab40'},
+    {'id': 'block_crack', 'ko': '블록 균열', 'color': '#b2ff59'},
+    {'id': 'alligator_crack', 'ko': '거북등 균열', 'color': '#ffd740'},
+    {'id': 'joint_crack', 'ko': '이음부 균열', 'color': '#40c4ff'},
+    {'id': 'other_crack', 'ko': '기타 균열', 'color': '#b388ff'},
+    {'id': 'water_ponding', 'ko': '물고임', 'color': '#18ffff'},
+    {'id': 'rutting', 'ko': '러팅', 'color': '#e040fb'},
+    {'id': 'patching', 'ko': '패칭', 'color': '#ffffff'},
+]
+
+
+def load_classes():
+    """src/classes.json: [{id, ko, color}] (the old {"main": [...], "sub": [...]} form also works).
+    'id' is what goes into classes.txt - keep it once labeling has started; names / colours may change."""
+    try:
+        d = json.loads((TOOL_DIR / 'classes.json').read_text(encoding='utf-8'))
+        if isinstance(d, dict):
+            d = d.get('classes') or d.get('main') or []
+        res = [c for c in d if isinstance(c, dict) and re.fullmatch(r'[\w.-]{1,60}', str(c.get('id', '')))]
+        if res:
+            return res
+    except (OSError, ValueError):
+        pass
+    return _DEFAULT_CLASSES
+
+
+# ---------------- folders / labels ----------------
+_LOCKS = {}
+_LOCKS_LOCK = threading.Lock()
+
+
+def folder_lock(top, sub):
+    with _LOCKS_LOCK:
+        return _LOCKS.setdefault((top, sub), threading.Lock())
+
+
+def nfc(s):
+    return unicodedata.normalize('NFC', s)
+
+
+def _visible_dirs(p):
+    try:
+        return sorted(nfc(e.name) for e in os.scandir(p) if e.is_dir() and not e.name.startswith(('.', '_')))
+    except OSError:
+        return []
+
+
+def list_tops():
+    return _visible_dirs(IMAGES)
+
+
+def list_subs(top):
+    return _visible_dirs(IMAGES / top) if top in list_tops() else []
+
+
+def sub_dir(top, sub):
+    """images/<top>/<sub> for names that really exist there (never a path from the browser as-is)."""
+    if top not in list_tops() or sub not in list_subs(top):
+        return None
+    return IMAGES / top / sub
+
+
+def list_images(D):
+    """Image files of one frame folder: its own images first, then those in sub folders (subcam/ ...).
+    Returns relative paths with '/'."""
+    res = []
+    try:
+        ents = sorted(os.scandir(D), key=lambda e: e.name)
+    except OSError:
+        return res
+    subs = []
+    for e in ents:
+        if e.is_file() and e.name.lower().endswith(IMG_EXT):
+            res.append(nfc(e.name))
+        elif e.is_dir() and not e.name.startswith(('.', '_')) and e.name.lower() not in SKIP_DIRS:
+            subs.append(e)
+    for e in subs:
+        try:
+            res += [nfc(f'{e.name}/{x.name}') for x in sorted(os.scandir(e.path), key=lambda x: x.name)
+                    if x.is_file() and x.name.lower().endswith(IMG_EXT)]
+        except OSError:
+            pass
+    return res
+
+
+def image_path(top, sub, rel):
+    D = sub_dir(top, sub)
+    if D is None or rel not in list_images(D):
+        return None
+    return D / rel
+
+
+def read_frames_csv(D):
+    """frames.csv of the old extraction tool -> {rel: {'off': frame offset, 'dist': metres}}."""
+    res = {}
+    try:
+        with open(D / 'frames.csv', encoding='utf-8-sig', newline='') as fh:
+            for r in csv.DictReader(fh):
+                f = (r.get('file') or '').replace('\\', '/')
+                if f:
+                    res[f] = {'cam': r.get('camera') or '', 'off': r.get('frame_offset') or '',
+                              'dist': r.get('dist_offset_m') or ''}
+    except (OSError, ValueError):
+        pass
+    return res
+
+
+def read_class_ids(folder):
+    """Class order (YOLO index -> id) of one image folder: its classes.txt, else src/classes.json."""
+    try:
+        ids = [x.strip() for x in (folder / 'classes.txt').read_text(encoding='utf-8').splitlines() if x.strip()]
+        if ids:
+            return ids
+    except OSError:
+        pass
+    return [c['id'] for c in load_classes()]
+
+
+def f6(v):
+    return f'{float(v):.6f}'
+
+
+def box_key(b):
+    return (b['c'], f6(b['cx']), f6(b['cy']), f6(b['w']), f6(b['h']))
+
+
+def read_label(img):
+    """YOLO txt next to an image -> (boxes [{c, cx, cy, w, h}], version). version '' = no file."""
+    txt = img.with_suffix('.txt')
+    try:
+        raw = txt.read_bytes()
+    except OSError:
+        return [], ''
+    ids = read_class_ids(img.parent)
+    boxes = []
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        p = line.split()
+        if len(p) < 5:
+            continue
+        try:
+            i, cx, cy, w, h = int(float(p[0])), *map(float, p[1:5])
+        except ValueError:
+            continue
+        boxes.append({'c': ids[i] if 0 <= i < len(ids) else f'class{i}', 'cx': cx, 'cy': cy, 'w': w, 'h': h})
+    return boxes, hashlib.sha1(raw).hexdigest()[:12]
+
+
+def _atomic_write(p, text):
+    tmp = p.with_name(p.name + '.tmp')
+    with open(tmp, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write(text)
+    os.replace(tmp, p)
+
+
+def write_label(img, boxes):
+    txt = img.with_suffix('.txt')
+    if not boxes:
+        try:
+            txt.unlink()
+        except OSError:
+            pass
+        return ''
+    ids0 = read_class_ids(img.parent)
+    ids = list(ids0)
+
+    def index(c):
+        if c in ids:
+            return ids.index(c)
+        m = re.fullmatch(r'class(\d+)', c)   # index that classes.txt has no name for: keep the number
+        if m and int(m.group(1)) >= len(ids):
+            return int(m.group(1))
+        ids.append(c)
+        return len(ids) - 1
+    lines = [f"{index(b['c'])} {f6(b['cx'])} {f6(b['cy'])} {f6(b['w'])} {f6(b['h'])}\n" for b in boxes]
+    if ids != ids0 or not (img.parent / 'classes.txt').is_file():
+        _atomic_write(img.parent / 'classes.txt', '\n'.join(ids) + '\n')
+    text = ''.join(lines)
+    _atomic_write(txt, text)
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
+
+
+# ---------------- logs: who changed what ----------------
+_LOGCACHE = {}  # (top, sub) -> (size, mtime, {img: [after boxes with 'by']}, [entries])
+
+
+def log_file(top, sub):
+    return LOGS / top / sub / 'edits.jsonl'
+
+
+def read_log(top, sub):
+    """-> ({img: last 'after' list}, all entries). Cached until the file changes."""
+    p = log_file(top, sub)
+    try:
+        st = p.stat()
+    except OSError:
+        return {}, []
+    c = _LOGCACHE.get((top, sub))
+    if c and c[0] == st.st_size and c[1] == st.st_mtime_ns:
+        return c[2], c[3]
+    last, ents = {}, []
+    with open(p, encoding='utf-8') as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            ents.append(e)
+            if isinstance(e.get('after'), list) and e.get('img'):
+                last[e['img']] = e['after']
+    _LOGCACHE[(top, sub)] = (st.st_size, st.st_mtime_ns, last, ents)
+    return last, ents
+
+
+def attribute(boxes, after):
+    """Give each box the name of who drew it, from the last logged state of that image ('' = unknown /
+    drawn before logging started)."""
+    who = {}
+    for a in after or []:
+        try:
+            who.setdefault((a[0], f6(a[1]), f6(a[2]), f6(a[3]), f6(a[4])), a[5])
+        except (IndexError, TypeError, ValueError):
+            pass
+    for b in boxes:
+        b['by'] = who.get(box_key(b), '')
+    return boxes
+
+
+def append_log(top, sub, entry):
+    p = log_file(top, sub)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, 'a', encoding='utf-8', newline='\n') as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + '\n')
+
+
+# ---------------- folder views for the page ----------------
+ACTIVE = {}  # (top, sub) -> {who: last seen}
+
+
+def active_names(match):
+    now = time.time()
+    return sorted({w for k, d in ACTIVE.items() if match(k) for w, t in d.items() if now - t < 20})
+
+
+def folder_signature(top, sub):
+    D = sub_dir(top, sub)
+    h = hashlib.sha1()
+    for rel in list_images(D):
+        try:
+            st = (D / rel).with_suffix('.txt').stat()
+            h.update(f'{rel}|{st.st_mtime_ns}|{st.st_size};'.encode())
+        except OSError:
+            h.update(f'{rel}|-;'.encode())
+    try:
+        st = log_file(top, sub).stat()
+        h.update(f'log|{st.st_size}|{st.st_mtime_ns}'.encode())
+    except OSError:
+        pass
+    return h.hexdigest()[:16]
+
+
+def folder_view(top, sub):
+    D = sub_dir(top, sub)
+    frames = read_frames_csv(D)
+    last, _ = read_log(top, sub)
+    imgs = []
+    for rel in list_images(D):
+        boxes, ver = read_label(D / rel)
+        fr = frames.get(rel, {})
+        imgs.append({'f': rel, 'ver': ver, 'boxes': attribute(boxes, last.get(rel)),
+                     'off': fr.get('off', ''), 'dist': fr.get('dist', '')})
+    return {'ok': True, 'top': top, 'sub': sub, 'v': folder_signature(top, sub), 'images': imgs}
+
+
+_SUBCACHE = {}  # (top, sub) -> (signature, summary)
+
+
+def sub_summary(top, sub):
+    sig = folder_signature(top, sub)
+    c = _SUBCACHE.get((top, sub))
+    if c and c[0] == sig:
+        return c[1]
+    D = sub_dir(top, sub)
+    rels = list_images(D)
+    n_lab = n_box = 0
+    for rel in rels:
+        b, _ = read_label(D / rel)
+        if b:
+            n_lab += 1
+            n_box += len(b)
+    _, ents = read_log(top, sub)
+    s = {'name': sub, 'n_img': len(rels), 'n_lab': n_lab, 'n_box': n_box,
+         'editors': sorted({e.get('who') for e in ents if e.get('who')})}
+    _SUBCACHE[(top, sub)] = (sig, s)
+    return s
+
+
+def save_label(top, sub, rel, boxes, base, who):
+    img = image_path(top, sub, rel)
+    if img is None:
+        return {'ok': False, 'err': '그런 이미지가 없습니다'}
+    if not isinstance(boxes, list) or len(boxes) > MAX_BOXES:
+        return {'ok': False, 'err': '박스 목록이 잘못되었습니다'}
+    clean = []
+    for b in boxes:
+        try:
+            c = str(b['c'])
+            x, y, w, h = (min(1.0, max(0.0, float(b[k]))) for k in ('x', 'y', 'w', 'h'))
+        except (KeyError, TypeError, ValueError):
+            return {'ok': False, 'err': '박스 값이 잘못되었습니다'}
+        if not re.fullmatch(r'[\w.-]{1,60}', c):
+            return {'ok': False, 'err': '클래스 이름이 잘못되었습니다'}
+        w, h = min(w, 1.0 - x), min(h, 1.0 - y)
+        if w <= 0 or h <= 0:
+            continue
+        clean.append({'c': c, 'cx': x + w / 2, 'cy': y + h / 2, 'w': w, 'h': h})
+    with folder_lock(top, sub):
+        old, ver = read_label(img)
+        last, _ = read_log(top, sub)
+        attribute(old, last.get(rel))
+        if (base or '') != ver:  # someone else saved this image after this browser loaded it
+            return {'ok': False, 'conflict': True, 'ver': ver, 'boxes': old,
+                    'err': '다른 사람이 먼저 이 사진을 고쳤습니다. 최신 내용으로 다시 불러왔습니다'}
+        prev = {box_key(b): b.get('by', '') for b in old}
+        for b in clean:
+            b['by'] = prev.get(box_key(b), who)  # unchanged boxes keep their author
+        new_ver = write_label(img, clean)
+        okeys, nkeys = {box_key(b) for b in old}, {box_key(b) for b in clean}
+        row = lambda b: [b['c'], round(b['cx'], 6), round(b['cy'], 6), round(b['w'], 6), round(b['h'], 6), b.get('by', '')]
+        added, removed = len(nkeys - okeys), len(okeys - nkeys)
+        if added or removed:
+            act = 'add' if not removed else 'delete' if not added else 'edit'
+            append_log(top, sub, {'t': time.strftime('%Y-%m-%d %H:%M:%S'), 'who': who, 'img': rel, 'action': act,
+                                  'added': added, 'removed': removed,
+                                  'before': [row(b) for b in old], 'after': [row(b) for b in clean]})
+    return {'ok': True, 'ver': new_ver, 'boxes': clean}
+
+
+# ---------------- protection for a server reachable from other PCs ----------------
+SESSION_DAYS = 30
+LOGIN_FAIL_MAX, LOGIN_FAIL_LOCK = 5, 15 * 60      # 5 wrong passwords from one person -> 15 min lock
+LOGIN_FAIL_GLOBAL = 30                             # 30 wrong passwords from anyone in 15 min -> logins closed 15 min
+MAX_BODY = 1 << 20
+RATE = {'get': (80, 400), 'post': (20, 80)}        # (per second, burst) per person
+MAX_CONN = 96
+_SEC = threading.Lock()
+_sessions, _fails, _buckets = {}, {}, {}
+
+
+def _key_tag():
+    return hashlib.sha256(('c1review|' + (APP.get('key') or '')).encode()).hexdigest()[:16]
+
+
+def _load_sessions():
+    try:
+        with open(SESSIONS_FILE, encoding='utf-8') as fh:
+            d = json.load(fh)
+        if d.get('_k') != _key_tag():   # password changed -> everyone logs in again
+            return
+        now = time.time()
+        _sessions.update({t: v for t, v in (d.get('s') or {}).items() if isinstance(v, dict) and v.get('exp', 0) > now})
+    except Exception:
+        pass
+
+
+def _save_sessions():
+    try:
+        SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SESSIONS_FILE.with_suffix('.tmp')
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump({'_k': _key_tag(), 's': _sessions}, fh)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, SESSIONS_FILE)
+    except OSError:
+        pass
+
+
+def _rate_ok(client, kind):
+    rate, burst = RATE[kind]
+    now = time.time()
+    with _SEC:
+        b = _buckets.get((client, kind))
+        if b is None:
+            b = _buckets[(client, kind)] = [burst, now]
+        b[0] = min(burst, b[0] + (now - b[1]) * rate)
+        b[1] = now
+        if b[0] < 1:
+            return False
+        b[0] -= 1
+        if len(_buckets) > 5000:
+            for k in [k for k, v in _buckets.items() if now - v[1] > 600]:
+                _buckets.pop(k, None)
+        return True
+
+
+class Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a cap on simultaneous connections."""
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, *a, **k):
+        self._slots = threading.BoundedSemaphore(MAX_CONN)
+        super().__init__(*a, **k)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class H(BaseHTTPRequestHandler):
+    timeout = 20
+    server_version = 'reviewer'
+    sys_version = ''
+
+    def log_message(self, *a):
+        pass
+
+    def _client(self):
+        h = self.headers
+        if self.client_address[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
+            ts = h.get('Tailscale-User-Login')
+            if ts:
+                return 'ts:' + ts
+            xff = (h.get('X-Forwarded-For') or '').split(',')[-1].strip()
+            if xff:
+                return 'ip:' + xff
+            return 'local'
+        return 'ip:' + self.client_address[0]
+
+    def _host_ok(self):
+        """Refuse foreign Host names (DNS rebinding)."""
+        host = (self.headers.get('Host') or '').strip().lower()
+        name = host.rsplit(':', 1)[0].strip('[]') if host.count(':') <= 1 or host.startswith('[') else host
+        if not name:
+            return False
+        if name in ('localhost', '127.0.0.1', '::1') or name.endswith('.ts.net') or '.' not in name:
+            return True
+        if re.fullmatch(r'[\d.]+', name) or ':' in name:
+            return True
+        return name in APP['allow_hosts']
+
+    def _session(self):
+        ck = self.headers.get('Cookie') or ''
+        tok = next((c.split('=', 1)[1].strip() for c in ck.split(';') if c.strip().startswith('c1s=')), '')
+        if not tok:
+            return None
+        with _SEC:
+            v = _sessions.get(tok)
+            if v and v.get('exp', 0) > time.time():
+                return v
+        return None
+
+    def _who(self):
+        ses = self._session()
+        return safe_name(ses['name']) if ses else ''
+
+    def _login(self, body):
+        client = self._client()
+        now = time.time()
+        with _SEC:
+            mine = [t for t in _fails.get(client, []) if now - t < LOGIN_FAIL_LOCK]
+            _fails[client] = mine
+            allf = sum(1 for v in _fails.values() for t in v if now - t < LOGIN_FAIL_LOCK)
+        if len(mine) >= LOGIN_FAIL_MAX:
+            left = int(LOGIN_FAIL_LOCK - (now - mine[-LOGIN_FAIL_MAX])) // 60 + 1
+            return {'ok': False, 'err': f'비밀번호를 여러 번 틀렸습니다. {left}분 뒤에 다시 하세요'}
+        if allf >= LOGIN_FAIL_GLOBAL:
+            return {'ok': False, 'err': '잘못된 접속 시도가 많아 잠시 로그인을 막았습니다. 15분 뒤에 다시 하세요'}
+        name, pw = safe_name(body.get('name')), str(body.get('pw') or '')[:200]
+        if not name:
+            return {'ok': False, 'err': '이름을 입력하세요'}
+        if not hmac.compare_digest(pw.encode(), APP['key'].encode()):
+            with _SEC:
+                _fails.setdefault(client, []).append(now)
+            log(f'로그인 실패: {client} (이름 {name})')
+            time.sleep(1.0)
+            return {'ok': False, 'err': '비밀번호가 틀렸습니다'}
+        tok = secrets.token_urlsafe(32)
+        with _SEC:
+            _fails.pop(client, None)
+            _sessions[tok] = {'name': name, 'exp': now + SESSION_DAYS * 86400, 'by': client}
+            for t in [t for t, v in _sessions.items() if v.get('exp', 0) <= now]:
+                _sessions.pop(t, None)
+            _save_sessions()
+        log(f'로그인: {name} ({client})')
+        secure = '; Secure' if (self.headers.get('X-Forwarded-Proto') or '').lower() == 'https' else ''
+        return {'ok': True, 'name': name, '_cookie': f'c1s={tok}; Path=/; Max-Age={SESSION_DAYS * 86400}; '
+                                                    f'HttpOnly; SameSite=Strict{secure}'}
+
+    def _guard(self, kind):
+        if self.headers.get('Tailscale-Funnel-Request') and not APP['allow_funnel']:
+            self._send(403, {'err': 'public (funnel) access is turned off'})
+            return True
+        if not self._host_ok():
+            self._send(421, {'err': 'unknown host'})
+            return True
+        if not _rate_ok(self._client(), kind):
+            self._send(429, {'ok': False, 'err': '요청이 너무 많습니다. 잠시 뒤에 다시 하세요'}, headers={'Retry-After': '5'})
+            return True
+        return False
+
+    def _send(self, code, body, ctype='application/json; charset=utf-8', cache=False, headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'private, max-age=86400' if cache else 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        path, q = unquote(u.path), parse_qs(u.query)
+        arg = lambda k: unicodedata.normalize('NFC', (q.get(k) or [''])[0])
+        if self._guard('get'):
+            return
+        if path == '/':
+            return self._send(200, PAGE, 'text/html; charset=utf-8')
+        if path == '/api/status':
+            who = self._who()
+            return self._send(200, {'authed': bool(who), 'me': who})
+        who = self._who()
+        if not who:
+            return self._send(401, {'err': 'login required'})
+        if path == '/api/tops':
+            return self._send(200, {'ok': True, 'classes': load_classes(), 'tops': [
+                {'name': t, 'n_sub': len(list_subs(t)), 'who': active_names(lambda k, t=t: k[0] == t)}
+                for t in list_tops()]})
+        top, sub = arg('top'), arg('sub')
+        if path == '/api/subs':
+            if top not in list_tops():
+                return self._send(404, {'err': 'no such folder'})
+            subs = []
+            for s in list_subs(top):
+                d = dict(sub_summary(top, s))
+                d['who'] = active_names(lambda k, s=s: k == (top, s))
+                subs.append(d)
+            return self._send(200, {'ok': True, 'subs': subs})
+        if sub_dir(top, sub) is None:
+            return self._send(404, {'err': 'no such folder'})
+        if path == '/api/folder':
+            ACTIVE.setdefault((top, sub), {})[who] = time.time()
+            if arg('v') and arg('v') == folder_signature(top, sub):
+                return self._send(200, {'ok': True, 'same': True})
+            return self._send(200, folder_view(top, sub))
+        if path == '/api/log':
+            _, ents = read_log(top, sub)
+            return self._send(200, {'ok': True, 'log': [{k: e.get(k) for k in ('t', 'who', 'img', 'action', 'added', 'removed')}
+                                                        for e in ents[-300:]]})
+        if path == '/img':
+            p = image_path(top, sub, arg('f'))
+            if p is None:
+                return self._send(404, {'err': 'not found'})
+            try:
+                data = p.read_bytes()
+            except OSError:
+                return self._send(404, {'err': 'not found'})
+            return self._send(200, data, 'image/png' if p.suffix.lower() == '.png' else 'image/jpeg', cache=True)
+        self._send(404, {'err': 'not found'})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        self.close_connection = True
+        if self._guard('post'):
+            return
+        if self.headers.get('X-Requested-With') != 'c1':   # CSRF: other sites cannot send this header
+            return self._send(403, {'ok': False, 'err': 'bad request origin'})
+        try:
+            ln = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            ln = -1
+        if ln < 0 or ln > MAX_BODY:
+            return self._send(413, {'ok': False, 'err': '요청이 너무 큽니다'})
+        try:
+            body = json.loads(self.rfile.read(ln) or b'{}')
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            return self._send(400, {'err': 'bad json'})
+        if path == '/api/login':
+            r = self._login(body)
+            ck = r.pop('_cookie', None)
+            return self._send(200, r, headers={'Set-Cookie': ck} if ck else None)
+        if path == '/api/logout':
+            ck = self.headers.get('Cookie') or ''
+            tok = next((c.split('=', 1)[1].strip() for c in ck.split(';') if c.strip().startswith('c1s=')), '')
+            with _SEC:
+                if _sessions.pop(tok, None):
+                    _save_sessions()
+            return self._send(200, {'ok': True}, headers={'Set-Cookie': 'c1s=; Path=/; Max-Age=0'})
+        who = self._who()
+        if not who:
+            return self._send(401, {'ok': False, 'err': 'login required'})
+        if path == '/api/save':
+            nf = lambda k: unicodedata.normalize('NFC', str(body.get(k) or ''))
+            try:
+                r = save_label(nf('top'), nf('sub'), nf('f'), body.get('boxes'), str(body.get('base') or ''), who)
+            except OSError as e:
+                log(f'저장 실패 ({who}): {e}')
+                r = {'ok': False, 'err': '저장하지 못했습니다 (파일 오류)'}
+            return self._send(200, r)
+        self._send(404, {'ok': False, 'err': 'not found'})
+
+
+PAGE = r'''<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>multi-reviewer</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px/1.4 system-ui,"Malgun Gothic",sans-serif;overflow:hidden}
+button{font:inherit;cursor:pointer}
+#top{position:absolute;left:0;right:0;top:0;height:36px;display:flex;align-items:center;gap:8px;padding:0 10px;background:#1b2226;border-bottom:1px solid #333}
+#top .t{font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#top .sp{flex:1}
+.tb{background:#263238;color:#eceff1;border:1px solid #455a64;border-radius:5px;padding:3px 10px;white-space:nowrap}
+.tb:hover{background:#37474f}
+#side{position:absolute;left:0;top:36px;bottom:0;width:250px;overflow:auto;background:#161b1e;border-right:1px solid #333}
+#side .it{padding:6px 10px;border-bottom:1px solid #222;cursor:pointer}
+#side .it:hover{background:#1f272b}#side .it.on{background:#0d47a1}
+#side .it .n{color:#fff}#side .it small{color:#90a4ae;display:block}
+#side .it .lab{color:#81c784}#side .it .act{color:#ffd54f}
+#mainA{position:absolute;left:250px;right:0;top:36px;bottom:0;display:flex;flex-direction:column}
+#strip{flex:none;display:flex;gap:4px;padding:4px 6px;overflow-x:auto;background:#1a1f22;border-bottom:1px solid #333}
+#strip button{flex:none;background:#263238;color:#cfd8dc;border:1px solid #455a64;border-radius:4px;padding:2px 8px;font-size:12px}
+#strip button.on{background:#1e88e5;color:#fff;border-color:#1e88e5}
+#strip button .c{color:#81c784;font-weight:700;margin-left:4px}#strip button.on .c{color:#fff}
+#strip button.ctr{outline:1px solid #ffd54f}
+#pal{flex:none;display:flex;gap:3px;padding:4px 6px;overflow-x:auto;background:#1a1f22;border-bottom:1px solid #333}
+#pal span{flex:none;padding:0 7px;border-radius:3px;border:1px solid #555;cursor:pointer;color:#ccc;white-space:nowrap;font-size:12px}
+#pal span.on{color:#000;font-weight:700}
+#view{flex:1;position:relative;overflow:hidden;background:#000;cursor:crosshair;min-height:0}
+#cv{position:absolute;left:0;top:0}
+#msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#90a4ae;font-size:15px;pointer-events:none;text-align:center;padding:20px}
+#info{flex:none;padding:3px 8px;background:#1a1f22;border-top:1px solid #333;font-size:12px;color:#b0bec5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#toast{position:fixed;left:50%;top:50px;transform:translateX(-50%);padding:8px 16px;border-radius:6px;color:#fff;font-weight:700;display:none;z-index:50;max-width:80vw}
+.ov{position:fixed;inset:0;background:#000c;display:none;align-items:center;justify-content:center;z-index:40}
+.card{background:#263238;padding:22px 26px;border-radius:8px;color:#fff;font:15px sans-serif;width:440px;max-height:85vh;overflow:auto}
+.card input{width:100%;padding:8px;font-size:15px;margin-top:8px}
+.card .pick{display:block;width:100%;text-align:left;padding:9px 12px;margin:4px 0;font-size:15px;border-radius:5px;border:1px solid #455a64;background:#37474f;color:#fff}
+.card .pick:hover{background:#0277bd}.card .pick small{color:#b0bec5}
+#help .card{width:560px;font-size:14px}#help td{padding:2px 10px 2px 0;vertical-align:top}#help td:first-child{color:#ffd54f;white-space:nowrap}
+#logv .card{width:700px;font:12px/1.5 Consolas,monospace}
+</style></head><body>
+<div id="top"><span class="t" id="title">multi-reviewer</span><span class="sp"></span>
+  <button class="tb" id="b_top" title="다른 상위 폴더">📁 폴더</button>
+  <button class="tb" id="b_log" title="이 폴더 편집 기록">🧾 기록</button>
+  <button class="tb" id="b_people" title="지금 접속 중">👥</button>
+  <button class="tb" id="b_me" title="이름 바꾸기 (다시 로그인)">👤</button>
+  <button class="tb" id="b_help" title="단축키 (H)">❓</button></div>
+<div id="side"></div>
+<div id="mainA"><div id="strip"></div><div id="pal"></div>
+  <div id="view"><canvas id="cv"></canvas><div id="msg">불러오는 중...</div></div>
+  <div id="info"></div></div>
+<div id="toast"></div>
+<div class="ov" id="login"><div class="card"><b>라벨링 접속</b><br><small style="color:#90a4ae">이름은 편집 기록과 박스에 표시됩니다. 사람마다 다르게 적어주세요.</small>
+  <input id="l_name" autocomplete="username" spellcheck="false" placeholder="이름 (예: 안재현)">
+  <input id="l_pw" type="password" autocomplete="current-password" placeholder="비밀번호">
+  <div id="l_err" style="color:#ff8a80;margin-top:6px;min-height:1em"></div>
+  <div style="text-align:right;margin-top:6px"><button id="l_ok">접속</button></div></div></div>
+<div class="ov" id="tops"><div class="card"><b>작업할 폴더</b> <small id="t_me" style="color:#90a4ae"></small><div id="t_list" style="margin-top:8px"></div></div></div>
+<div class="ov" id="help"><div class="card"><b>단축키</b><table style="margin-top:8px">
+<tr><td>왼쪽 드래그</td><td>박스 그리기 (선택된 클래스)</td></tr>
+<tr><td>1 ~ 9, 0 (1→0 빠르게 = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
+<tr><td>우클릭</td><td>박스 지우기</td></tr>
+<tr><td>휠 / 우클릭 드래그</td><td>확대·축소 / 이동</td></tr>
+<tr><td>F, 더블클릭</td><td>화면 맞춤</td></tr>
+<tr><td>A D, ← →</td><td>이전 / 다음 사진</td></tr>
+<tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
+<tr><td>Backspace, Ctrl+Z</td><td>내가 방금 한 편집 되돌리기</td></tr>
+<tr><td>H</td><td>이 도움말</td></tr></table>
+<p style="color:#90a4ae">고치면 바로 저장됩니다 (사진 옆 YOLO txt). 누구나 모든 박스를 고칠 수 있고, 누가 고쳤는지는 logs 에 남습니다.
+박스 옆 이름 = 그 박스를 그린 사람. 다른 사람이 고친 내용은 3초 안에 보입니다.</p></div></div>
+<div class="ov" id="logv"><div class="card"><b>편집 기록</b> <small id="lg_t" style="color:#90a4ae"></small><div id="lg" style="margin-top:8px;white-space:pre-wrap"></div></div></div>
+<script>
+const $=id=>document.getElementById(id);
+const _fetch=window.fetch.bind(window);
+let ME='',relogin=false;
+window.fetch=async(u,o={})=>{o.headers=Object.assign({'X-Requested-With':'c1'},o.headers||{});
+  const r=await _fetch(u,o);
+  if(r.status===401&&ME&&!relogin){relogin=true;toast('다시 로그인해 주세요','#ff8f00e0',3000);await login();location.reload()}
+  if(r.status===429)toast('요청이 너무 많습니다. 잠시 기다려 주세요','#ff8f00e0',2000);
+  return r};
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
+async function getj(u){return (await fetch(u)).json()}
+function toast(t,c,ms){const el=$('toast');el.textContent=t;el.style.background=c||'#000c';el.style.display='block';clearTimeout(el._t);el._t=setTimeout(()=>el.style.display='none',ms||900)}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const cleanName=v=>(v||'').trim().replace(/[^\w.\-가-힣]+/g,'_').replace(/^[._]+|[._]+$/g,'').slice(0,40);
+const qs=o=>Object.entries(o).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
+function show(id,on){$(id).style.display=on?'flex':'none'}
+
+// ---------- login / folder pick ----------
+function login(){return new Promise(res=>{show('login',true);const n=$('l_name'),p=$('l_pw');
+  n.value=localStorage.getItem('mr_who')||ME||'';p.value='';$('l_err').textContent='';setTimeout(()=>(n.value?p:n).focus(),0);
+  $('l_ok').onclick=async()=>{const name=cleanName(n.value);if(!name){$('l_err').textContent='이름을 입력하세요';return}
+    const r=await post('/api/login',{name,pw:p.value});if(!r.ok){$('l_err').textContent=r.err;p.select();return}
+    localStorage.setItem('mr_who',r.name);ME=r.name;show('login',false);res(r.name)};
+  n.onkeydown=p.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter')$('l_ok').onclick()}})}
+let CL=[],CLI={};
+function pickTop(){return new Promise(async res=>{show('tops',true);$('t_me').textContent='('+ME+')';
+  const r=await getj('/api/tops');CL=r.classes||[];const L=$('t_list');L.textContent='';
+  if(!r.tops.length)L.textContent='images 폴더 안에 폴더가 없습니다.';
+  for(const t of r.tops){const b=document.createElement('button');b.className='pick';b.textContent=t.name+' ';
+    const sm=document.createElement('small');sm.textContent=t.n_sub+'개 폴더'+(t.who.length?' · 작업 중: '+t.who.join(', '):'');b.appendChild(sm);
+    b.onclick=()=>{show('tops',false);sessionStorage.setItem('mr_top',t.name);res(t.name)};L.appendChild(b)}})}
+
+// ---------- state ----------
+let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,undo=[],lastOne=0;
+const V={img:null,s:1,ox:0,oy:0,W:0,H:0,f:''};
+const cv=$('cv'),view=$('view');
+const cur=()=>IMGS[IDX];
+const clsOf=id=>CLI[id]||{id,ko:id,color:'#9e9e9e'};
+function savePos(){if(TOP&&SUB)localStorage.setItem('mr_pos_'+TOP,JSON.stringify({sub:SUB,f:cur()?cur().f:''}))}
+
+async function loadSubs(keep){const r=await getj('/api/subs?'+qs({top:TOP}));if(!r.ok)return;SUBS=r.subs;drawSide(keep)}
+function drawSide(keep){const S=$('side'),st=S.scrollTop;S.textContent='';
+  for(const s of SUBS){const d=document.createElement('div');d.className='it'+(s.name===SUB?' on':'');
+    d.innerHTML=`<span class="n">${esc(s.name)}</span><small>${s.n_lab?`<span class="lab">라벨 ${s.n_lab}/${s.n_img}장 · ${s.n_box}박스</span>`:`사진 ${s.n_img}장`}${s.who.length?` · <span class="act">● ${esc(s.who.join(', '))}</span>`:''}</small>`;
+    d.onclick=()=>openSub(s.name);S.appendChild(d)}
+  if(keep)S.scrollTop=st;else{const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'center'})}}
+async function openSub(name,f){SUB=name;FV=null;undo=[];drawSide(true);const on=$('side').querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});
+  await syncFolder(true);let i=f?IMGS.findIndex(x=>x.f===f):-1;if(i<0)i=Math.max(0,IMGS.findIndex(x=>x.off==='0'));
+  setImg(i<0?0:i)}
+function stepSub(d){const i=SUBS.findIndex(s=>s.name===SUB)+d;if(i>=0&&i<SUBS.length)openSub(SUBS[i].name)}
+
+// ---------- live sync ----------
+const pending={};  // f -> save in progress (sync leaves that image alone)
+let syncing=false;
+async function syncFolder(full){if(!SUB||syncing&&!full)return;syncing=true;
+  try{const r=await getj('/api/folder?'+qs({top:TOP,sub:SUB,v:full||!FV?'':FV.v}));
+    if(!r.ok||r.same)return;
+    if(r.top!==TOP||r.sub!==SUB)return;
+    const old={};for(const x of IMGS)old[x.f]=x;
+    FV=r;IMGS=r.images.map(x=>{const o=old[x.f];if(o&&pending[x.f])return o;return x});
+    drawStrip();redraw();info()}
+  catch(e){}finally{syncing=false}}
+setInterval(()=>{if(!document.hidden)syncFolder(false)},3000);
+setInterval(()=>{if(!document.hidden&&TOP)loadSubs(true)},10000);
+
+// ---------- strip / palette / info ----------
+function drawStrip(){const S=$('strip');S.textContent='';
+  IMGS.forEach((x,i)=>{const b=document.createElement('button');b.className=(i===IDX?'on':'')+(x.off==='0'?' ctr':'');
+    const sub=x.f.includes('/'),dist=x.dist!==''&&x.dist!=null?(+x.dist>=0?'+':'')+(+x.dist).toFixed(1)+'m':'';
+    b.innerHTML=esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'');
+    b.title=x.f;b.onclick=()=>setImg(i);S.appendChild(b)});
+  const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'nearest',inline:'nearest'})}
+function drawPal(){$('pal').innerHTML=CL.map((c,i)=>`<span data-i="${i}" class="${cls===i?'on':''}" style="border-color:${c.color};${cls===i?'background:'+c.color:''}">${i+1} ${esc(c.ko||c.id)}</span>`).join('')}
+$('pal').onclick=e=>{const s=e.target.closest('span[data-i]');if(s){cls=+s.dataset.i;drawPal();localStorage.setItem('mr_cls',cls)}};
+function info(){const x=cur();if(!x){$('info').textContent='';return}
+  const by={};for(const b of x.boxes)by[b.by||'?']=(by[b.by||'?']||0)+1;
+  $('info').textContent=`${TOP} / ${SUB} / ${x.f}   ${V.W?V.W+'×'+V.H:''}   박스 ${x.boxes.length}`+(x.boxes.length?'  ('+Object.entries(by).map(([k,v])=>(k==='?'?'기존':k)+' '+v).join(', ')+')':'')+`   ·   사진 ${IDX+1}/${IMGS.length}  ·  H 단축키`;
+  $('title').textContent=`${TOP} / ${SUB}  (${ME})`}
+
+// ---------- image view ----------
+let loadT=null;
+function setImg(i){if(!IMGS.length){IDX=0;V.img=null;$('msg').textContent='이 폴더에 사진이 없습니다';$('msg').style.display='flex';redraw();info();drawStrip();return}
+  IDX=Math.max(0,Math.min(IMGS.length-1,i));const x=cur();drawStrip();info();savePos();
+  const key=SUB+'|'+x.f;if(V.f===key&&V.img){redraw();return}
+  V.img=null;V.f=key;$('msg').textContent='사진 불러오는 중...';$('msg').style.display='flex';redraw();
+  const im=new Image(),f=x.f;im.onload=()=>{if(V.f!==key)return;V.img=im;V.W=im.naturalWidth;V.H=im.naturalHeight;$('msg').style.display='none';fit();redraw();info();prefetch()};
+  im.onerror=()=>{if(V.f===key)$('msg').textContent='사진을 열 수 없습니다'};
+  im.src='/img?'+qs({top:TOP,sub:SUB,f})}
+function prefetch(){const n=IMGS[IDX+1];if(n){const im=new Image();im.src='/img?'+qs({top:TOP,sub:SUB,f:n.f})}}
+function fit(){if(!V.img)return;const W=view.clientWidth,H=view.clientHeight;V.s=Math.min(W/V.W,H/V.H);V.ox=(W-V.W*V.s)/2;V.oy=(H-V.H*V.s)/2}
+function toPx(b){return{x:(b.cx-b.w/2)*V.W,y:(b.cy-b.h/2)*V.H,w:b.w*V.W,h:b.h*V.H}}
+function redraw(){const W=view.clientWidth,H=view.clientHeight;if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+  const c=cv.getContext('2d');c.fillStyle='#000';c.fillRect(0,0,W,H);if(!V.img)return;
+  c.imageSmoothingQuality='high';c.drawImage(V.img,V.ox,V.oy,V.W*V.s,V.H*V.s);
+  const x=cur(),hv=hoverBox();
+  (x?x.boxes:[]).forEach((b,i)=>{const p=toPx(b),cl=clsOf(b.c);const X=V.ox+p.x*V.s,Y=V.oy+p.y*V.s,w=p.w*V.s,h=p.h*V.s;
+    c.save();c.lineWidth=i===hv?3:2;c.strokeStyle=cl.color;if(b.by&&b.by!==ME)c.setLineDash([6,4]);c.strokeRect(X,Y,w,h);c.setLineDash([]);
+    c.font='bold 12px sans-serif';const t=(cl.ko||cl.id)+(b.by?' · '+b.by:''),tw=c.measureText(t).width+6,ty=Y<16?Y+h:Y-16;
+    c.fillStyle=cl.color;c.fillRect(X-1,ty,tw,16);c.fillStyle='#000';c.fillText(t,X+2,ty+12);c.restore()});
+  if(drag){const b=norm(drag);c.strokeStyle=(CL[cls]||{}).color||'#fff';c.setLineDash([4,3]);c.lineWidth=2;
+    c.strokeRect(V.ox+b.x*V.s,V.oy+b.y*V.s,b.w*V.s,b.h*V.s);c.setLineDash([])}}
+function toImg(e){const r=cv.getBoundingClientRect();return{x:Math.max(0,Math.min(V.W,(e.clientX-r.left-V.ox)/V.s)),y:Math.max(0,Math.min(V.H,(e.clientY-r.top-V.oy)/V.s))}}
+const norm=d=>({x:Math.min(d.a.x,d.b.x),y:Math.min(d.a.y,d.b.y),w:Math.abs(d.b.x-d.a.x),h:Math.abs(d.b.y-d.a.y)});
+let mouse=null;
+function hoverBox(){const x=cur();if(!x||!V.img||!mouse)return -1;const r=cv.getBoundingClientRect();
+  if(mouse.x<r.left||mouse.x>r.right||mouse.y<r.top||mouse.y>r.bottom)return -1;
+  const q={x:(mouse.x-r.left-V.ox)/V.s,y:(mouse.y-r.top-V.oy)/V.s};let best=-1,ba=1e18;
+  x.boxes.forEach((b,i)=>{const p=toPx(b);if(q.x>=p.x&&q.x<=p.x+p.w&&q.y>=p.y&&q.y<=p.y+p.h&&p.w*p.h<ba){best=i;ba=p.w*p.h}});return best}
+
+// ---------- saving ----------
+const chain={};
+function commit(x,boxes,noUndo){  // boxes: [{c,cx,cy,w,h,by}] -> save (in order per image)
+  const before=x.boxes.map(b=>({...b}));x.boxes=boxes;if(!noUndo){undo.push({sub:SUB,f:x.f,boxes:before});if(undo.length>100)undo.shift()}
+  redraw();drawStrip();info();
+  pending[x.f]=(pending[x.f]||0)+1;const sub=SUB,f=x.f;
+  chain[f]=(chain[f]||Promise.resolve()).then(async()=>{
+    const send=x.boxes.map(b=>({c:b.c,x:b.cx-b.w/2,y:b.cy-b.h/2,w:b.w,h:b.h}));
+    let r;try{r=await post('/api/save',{top:TOP,sub,f,base:x.ver,boxes:send})}catch(e){r={ok:false,err:'서버에 연결할 수 없습니다'}}
+    if(r.ok){x.ver=r.ver;x.boxes=r.boxes}
+    else if(r.conflict){x.ver=r.ver;x.boxes=r.boxes;toast(r.err,'#ff8f00e0',3000)}
+    else toast('저장 실패: '+(r.err||''),'#c62828e0',3000);
+    if(sub===SUB){redraw();drawStrip();info()}
+  }).finally(()=>{pending[f]--;if(!pending[f])delete pending[f]})}
+function undoLast(){const u=undo.pop();if(!u)return toast('되돌릴 편집이 없습니다');
+  if(u.sub!==SUB)return toast('다른 폴더의 편집입니다. 그 폴더에서 되돌리세요');
+  const x=IMGS.find(y=>y.f===u.f);if(!x)return;commit(x,u.boxes,true);const i=IMGS.indexOf(x);if(i!==IDX)setImg(i);toast('되돌림')}
+
+// ---------- mouse ----------
+let drag=null,pan=null;
+cv.addEventListener('mousedown',e=>{mouse={x:e.clientX,y:e.clientY};if(!V.img)return;e.preventDefault();
+  if(e.button===0){const p=toImg(e);drag={a:p,b:p}}
+  else pan={x:e.clientX,y:e.clientY,ox:V.ox,oy:V.oy,moved:false,btn:e.button}});
+const BIT=[1,4,2];
+window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
+  if(pan&&!(e.buttons&(BIT[pan.btn]||0))){pan=null;return}   // button released outside the window
+  if(drag&&!(e.buttons&1)){drag=null;redraw();return}
+  if(drag){drag.b=toImg(e);redraw()}
+  else if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.abs(dx)+Math.abs(dy)>3)pan.moved=true;
+    if(pan.moved){V.ox=pan.ox+dx;V.oy=pan.oy+dy;redraw()}}
+  else if(V.img&&e.target===cv)redraw()});
+window.addEventListener('mouseup',e=>{mouse={x:e.clientX,y:e.clientY};  // act on where the click happened
+  if(drag){const b=norm(drag);drag=null;const x=cur();
+    if(x&&V.img&&b.w*V.s>=6&&b.h*V.s>=6&&CL[cls]){
+      commit(x,[...x.boxes,{c:CL[cls].id,cx:(b.x+b.w/2)/V.W,cy:(b.y+b.h/2)/V.H,w:b.w/V.W,h:b.h/V.H,by:ME}])}
+    else redraw()}
+  if(pan){const p=pan;pan=null;
+    if(!p.moved&&p.btn===2){const i=hoverBox(),x=cur();if(x&&i>=0)commit(x,x.boxes.filter((_,j)=>j!==i))}}});
+window.addEventListener('blur',()=>{if(drag||pan){drag=null;pan=null;redraw()}});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('wheel',e=>{if(!V.img)return;e.preventDefault();const r=cv.getBoundingClientRect(),cx=e.clientX-r.left,cy=e.clientY-r.top;
+  const lo=Math.min(cv.width/V.W,cv.height/V.H)*0.5,ns=Math.max(lo,Math.min(8,V.s*(e.deltaY<0?1.25:0.8)));
+  V.ox=cx-(cx-V.ox)*ns/V.s;V.oy=cy-(cy-V.oy)*ns/V.s;V.s=ns;redraw()},{passive:false});
+cv.addEventListener('dblclick',()=>{fit();redraw()});
+window.addEventListener('resize',()=>{fit();redraw()});
+
+// ---------- keys ----------
+document.addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT'||$('login').style.display==='flex'||$('tops').style.display==='flex')return;
+  const k=e.key;
+  if(k==='Escape'){show('help',false);show('logv',false);if(drag){drag=null;redraw()}return}
+  if(/^[0-9]$/.test(k)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=+k;const now=Date.now();
+    if(i===0&&now-lastOne<700)i=10;lastOne=i===1?now:0;if(i===0)i=10;
+    const c=CL[i-1];if(!c)return;const hv=hoverBox(),x=cur();
+    if(hv>=0&&x){if(x.boxes[hv].c!==c.id){const bs=x.boxes.map(b=>({...b}));bs[hv].c=c.id;commit(x,bs)}toast('박스 클래스 → '+(c.ko||c.id),c.color+'e0');return}
+    cls=i-1;drawPal();localStorage.setItem('mr_cls',cls);toast(c.ko||c.id,c.color+'e0');return}
+  if(k==='Backspace'||((e.ctrlKey||e.metaKey)&&(k==='z'||k==='Z'))){e.preventDefault();undoLast();return}
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  if(k==='ArrowRight'||k==='d'||k==='D'){e.preventDefault();setImg(IDX+1)}
+  else if(k==='ArrowLeft'||k==='a'||k==='A'){e.preventDefault();setImg(IDX-1)}
+  else if(k==='ArrowDown'||k==='s'||k==='S'){e.preventDefault();stepSub(1)}
+  else if(k==='ArrowUp'||k==='w'||k==='W'){e.preventDefault();stepSub(-1)}
+  else if(k==='f'||k==='F'){fit();redraw()}
+  else if(k==='h'||k==='H'){show('help',$('help').style.display!=='flex')}});
+for(const id of ['help','logv'])$(id).onclick=e=>{if(e.target.id===id)show(id,false)};
+
+// ---------- toolbar ----------
+$('b_help').onclick=e=>{e.currentTarget.blur();show('help',true)};
+$('b_top').onclick=e=>{e.currentTarget.blur();sessionStorage.removeItem('mr_top');location.reload()};
+$('b_me').onclick=async e=>{e.currentTarget.blur();await post('/api/logout');localStorage.removeItem('mr_who');location.reload()};
+$('b_people').onclick=async e=>{e.currentTarget.blur();const r=await getj('/api/tops');const t=(r.tops||[]).find(t=>t.name===TOP);
+  alert('나: '+ME+'\n지금 이 폴더('+TOP+')에서 작업 중: '+((t&&t.who.join(', '))||'-'))};
+$('b_log').onclick=async e=>{e.currentTarget.blur();if(!SUB)return;const r=await getj('/api/log?'+qs({top:TOP,sub:SUB}));
+  $('lg_t').textContent=SUB+' (최근 '+r.log.length+'개)';
+  const A={add:'추가',delete:'삭제',edit:'수정'};
+  $('lg').textContent=r.log.length?r.log.slice().reverse().map(x=>`${x.t}  ${x.who}  ${A[x.action]||x.action}  ${x.img}  (+${x.added} -${x.removed})`).join('\n'):'아직 기록이 없습니다';
+  show('logv',true)};
+
+// ---------- boot ----------
+(async()=>{
+  const s=await getj('/api/status');ME=s.me||'';
+  if(!s.authed)await login();
+  let t=sessionStorage.getItem('mr_top');
+  const r=await getj('/api/tops');CL=r.classes||[];
+  if(!t||!r.tops.some(x=>x.name===t))t=await pickTop();
+  TOP=t;CLI={};for(const c of CL)CLI[c.id]=c;cls=Math.min(+(localStorage.getItem('mr_cls')||0),CL.length-1);drawPal();
+  await loadSubs();
+  if(!SUBS.length){$('msg').textContent='이 폴더 안에 하위 폴더가 없습니다';info();$('title').textContent=TOP+'  ('+ME+')';return}
+  let pos={};try{pos=JSON.parse(localStorage.getItem('mr_pos_'+TOP)||'{}')}catch(e){}
+  const sub=SUBS.some(x=>x.name===pos.sub)?pos.sub:SUBS[0].name;
+  await openSub(sub,pos.f);
+})();
+</script></body></html>'''
+
+
+def main():
+    ap = argparse.ArgumentParser(description='multi-reviewer: shared YOLO label editing for images/ (logs in logs/)')
+    ap.add_argument('--port', type=int, default=8765)
+    ap.add_argument('--host', default='0.0.0.0', help='address to listen on (127.0.0.1 = this PC only)')
+    ap.add_argument('--key', default=None, help=f'login password (default: {KEY_FILE} or C1_REVIEW_KEY)')
+    ap.add_argument('--allow-host', action='append', default=[],
+                    help='extra host name allowed in the Host header (besides localhost, *.ts.net, IPs)')
+    ap.add_argument('--allow-funnel', action='store_true', help='also answer tailscale funnel (public) requests')
+    a = ap.parse_args()
+    APP['key'] = (a.key if a.key is not None else default_key()).strip()
+    if not APP['key']:
+        print(f'오류: 비밀번호가 없습니다. init.bat 을 실행하거나 {KEY_FILE} 를 만드세요')
+        raise SystemExit(1)
+    try:
+        saved = [x.strip() for x in (CONF / 'allow_hosts.txt').read_text(encoding='utf-8').splitlines()]
+    except OSError:
+        saved = []
+    APP['allow_hosts'] = tuple(sorted({h.lower() for h in a.allow_host + saved if h and not h.startswith('#')}))
+    APP['allow_funnel'] = a.allow_funnel
+    IMAGES.mkdir(exist_ok=True)
+    LOGS.mkdir(exist_ok=True)
+    _load_sessions()
+    srv = Server((a.host, a.port), H)
+    tops = list_tops()
+    print(f'images: {IMAGES}  (폴더 {len(tops)}개: {", ".join(tops[:8])}{" ..." if len(tops) > 8 else ""})')
+    print(f'logs:   {LOGS}')
+    if APP['allow_hosts']:
+        print('허용된 외부 주소: ' + ', '.join(APP['allow_hosts']))
+    print(f'접속: http://127.0.0.1:{a.port}/  (다른 PC: http://이PC의IP:{a.port}/)  이 창을 닫으면 서버가 꺼집니다')
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

@@ -5,3 +5,7 @@ __pycache__/
 *.log
 *_백업_*
 .venv/
+
+images/*/
+logs/*
+!logs/.gitkeep
