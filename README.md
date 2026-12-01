@@ -20,7 +20,7 @@
 ## 설치
 
 ```bash
-git clone https://github.com/<계정>/multi-reviewer.git
+git clone https://github.com/anthony0514/multi-reviewer.git
 cd multi-reviewer
 ./init.sh          # .venv 만들고 requirements.txt 설치 (PPT 기능용)
 ```
