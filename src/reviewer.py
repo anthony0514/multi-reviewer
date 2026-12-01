@@ -751,8 +751,8 @@ button{font:inherit;cursor:pointer}
 <tr><td>F, 더블클릭</td><td>화면 맞춤</td></tr>
 <tr><td>A D, ← →</td><td>이전 / 다음 사진</td></tr>
 <tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
-<tr><td>Ctrl+Z, Backspace</td><td>내 편집 되돌리기 (100개까지, 다른 폴더 것도)</td></tr>
-<tr><td>Ctrl+Y, Ctrl+Shift+Z</td><td>되돌린 것 다시 하기 (100개까지)</td></tr>
+<tr><td>Z, Backspace</td><td>내 편집 되돌리기 (100개까지, 다른 폴더 것도)</td></tr>
+<tr><td>Y</td><td>되돌린 것 다시 하기 (100개까지)</td></tr>
 <tr><td>H</td><td>이 도움말</td></tr></table>
 <p style="color:#90a4ae">고치면 바로 저장됩니다 (사진 옆 YOLO txt). 누구나 모든 박스를 고칠 수 있고, 누가 고쳤는지는 logs 에 남습니다.
 박스 옆 이름 = 그 박스를 그린 사람. 다른 사람이 고친 내용은 3초 안에 보입니다.</p></div></div>
@@ -961,17 +961,17 @@ window.addEventListener('resize',()=>{fit();redraw()});
 // ---------- keys ----------
 document.addEventListener('keydown',e=>{
   if(e.target.tagName==='INPUT'||$('login').style.display==='flex'||$('tops').style.display==='flex')return;
-  const k=e.key;
+  // letter shortcuts by key position, so they also work while the Korean input mode is on (z -> ㅋ)
+  const k=e.code&&/^Key[A-Z]$/.test(e.code)&&!/^[a-zA-Z]$/.test(e.key)?e.code.slice(3).toLowerCase():e.key;
   if(k==='Escape'){show('help',false);show('logv',false);if(move)endMove(true);if(drag){drag=null;redraw()}return}
   if(/^[0-9]$/.test(k)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=+k;const now=Date.now();
     if(i===0&&now-lastOne<700)i=10;lastOne=i===1?now:0;if(i===0)i=10;
     const c=CL[i-1];if(!c)return;const hv=hoverBox(),x=cur();
     if(hv>=0&&x){if(x.boxes[hv].c!==c.id){const bs=x.boxes.map(b=>({...b}));bs[hv].c=c.id;bs[hv]._from=hv;commit(x,bs)}toast('박스 클래스 → '+(c.ko||c.id),c.color+'e0');return}
     cls=i-1;drawPal();localStorage.setItem('mr_cls',cls);toast(c.ko||c.id,c.color+'e0');return}
-  const mod=e.ctrlKey||e.metaKey;
-  if(mod&&(k==='y'||k==='Y'||(e.shiftKey&&(k==='z'||k==='Z')))){e.preventDefault();replay('redo');return}
-  if(k==='Backspace'||(mod&&(k==='z'||k==='Z'))){e.preventDefault();replay('undo');return}
   if(e.ctrlKey||e.metaKey||e.altKey)return;
+  if(k==='z'||k==='Z'||k==='Backspace'){e.preventDefault();replay('undo');return}
+  if(k==='y'||k==='Y'){e.preventDefault();replay('redo');return}
   if(k==='ArrowRight'||k==='d'||k==='D'){e.preventDefault();setImg(IDX+1)}
   else if(k==='ArrowLeft'||k==='a'||k==='A'){e.preventDefault();setImg(IDX-1)}
   else if(k==='ArrowDown'||k==='s'||k==='S'){e.preventDefault();stepSub(1)}
