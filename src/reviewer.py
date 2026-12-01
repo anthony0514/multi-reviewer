@@ -366,7 +366,9 @@ def save_label(top, sub, rel, boxes, base, who):
         w, h = min(w, 1.0 - x), min(h, 1.0 - y)
         if w <= 0 or h <= 0:
             continue
-        clean.append({'c': c, 'cx': x + w / 2, 'cy': y + h / 2, 'w': w, 'h': h})
+        fr = b.get('from')
+        clean.append({'c': c, 'cx': x + w / 2, 'cy': y + h / 2, 'w': w, 'h': h,
+                      'from': fr if isinstance(fr, int) and not isinstance(fr, bool) else None})
     with folder_lock(top, sub):
         old, ver = read_label(img)
         last, _ = read_log(top, sub)
@@ -374,9 +376,14 @@ def save_label(top, sub, rel, boxes, base, who):
         if (base or '') != ver:  # someone else saved this image after this browser loaded it
             return {'ok': False, 'conflict': True, 'ver': ver, 'boxes': old,
                     'err': '다른 사람이 먼저 이 사진을 고쳤습니다. 최신 내용으로 다시 불러왔습니다'}
-        prev = {box_key(b): b.get('by', '') for b in old}
+        prev, used = {box_key(b): b.get('by', '') for b in old}, set()
         for b in clean:
-            b['by'] = prev.get(box_key(b), who)  # unchanged boxes keep their author
+            fr = b.pop('from', None)
+            if fr is not None and 0 <= fr < len(old) and fr not in used:  # moved / retyped: same box, same author
+                used.add(fr)
+                b['by'] = old[fr].get('by', '')
+            else:
+                b['by'] = prev.get(box_key(b), who)  # unchanged boxes keep their author
         new_ver = write_label(img, clean)
         okeys, nkeys = {box_key(b) for b in old}, {box_key(b) for b in clean}
         row = lambda b: [b['c'], round(b['cx'], 6), round(b['cy'], 6), round(b['w'], 6), round(b['h'], 6), b.get('by', '')]
@@ -736,14 +743,16 @@ button{font:inherit;cursor:pointer}
   <div style="text-align:right;margin-top:6px"><button id="l_ok">접속</button></div></div></div>
 <div class="ov" id="tops"><div class="card"><b>작업할 폴더</b> <small id="t_me" style="color:#90a4ae"></small><div id="t_list" style="margin-top:8px"></div></div></div>
 <div class="ov" id="help"><div class="card"><b>단축키</b><table style="margin-top:8px">
-<tr><td>왼쪽 드래그</td><td>박스 그리기 (선택된 클래스)</td></tr>
+<tr><td>왼쪽 드래그 (빈 곳)</td><td>박스 그리기 (선택된 클래스)</td></tr>
+<tr><td>박스 안에서 드래그</td><td>박스 옮기기 (Shift+드래그 = 박스 안에서도 새로 그리기)</td></tr>
 <tr><td>1 ~ 9, 0 (1→0 빠르게 = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
-<tr><td>우클릭</td><td>박스 지우기</td></tr>
+<tr><td>R, Delete</td><td>마우스 아래 박스 지우기</td></tr>
 <tr><td>휠 / 우클릭 드래그</td><td>확대·축소 / 이동</td></tr>
 <tr><td>F, 더블클릭</td><td>화면 맞춤</td></tr>
 <tr><td>A D, ← →</td><td>이전 / 다음 사진</td></tr>
 <tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
-<tr><td>Backspace, Ctrl+Z</td><td>내가 방금 한 편집 되돌리기</td></tr>
+<tr><td>Ctrl+Z, Backspace</td><td>내 편집 되돌리기 (100개까지, 다른 폴더 것도)</td></tr>
+<tr><td>Ctrl+Y, Ctrl+Shift+Z</td><td>되돌린 것 다시 하기 (100개까지)</td></tr>
 <tr><td>H</td><td>이 도움말</td></tr></table>
 <p style="color:#90a4ae">고치면 바로 저장됩니다 (사진 옆 YOLO txt). 누구나 모든 박스를 고칠 수 있고, 누가 고쳤는지는 logs 에 남습니다.
 박스 옆 이름 = 그 박스를 그린 사람. 다른 사람이 고친 내용은 3초 안에 보입니다.</p></div></div>
@@ -781,7 +790,8 @@ function pickTop(){return new Promise(async res=>{show('tops',true);$('t_me').te
     b.onclick=()=>{show('tops',false);sessionStorage.setItem('mr_top',t.name);res(t.name)};L.appendChild(b)}})}
 
 // ---------- state ----------
-let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,undo=[],lastOne=0;
+let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,lastOne=0;
+let HIST={u:[],r:[]};const HMAX=100;  // my own edits: undo / redo, 100 each, kept in this browser per name + folder
 const V={img:null,s:1,ox:0,oy:0,W:0,H:0,f:''};
 const cv=$('cv'),view=$('view');
 const cur=()=>IMGS[IDX];
@@ -794,7 +804,7 @@ function drawSide(keep){const S=$('side'),st=S.scrollTop;S.textContent='';
     d.innerHTML=`<span class="n">${esc(s.name)}</span><small>${s.n_lab?`<span class="lab">라벨 ${s.n_lab}/${s.n_img}장 · ${s.n_box}박스</span>`:`사진 ${s.n_img}장`}${s.who.length?` · <span class="act">● ${esc(s.who.join(', '))}</span>`:''}</small>`;
     d.onclick=()=>openSub(s.name);S.appendChild(d)}
   if(keep)S.scrollTop=st;else{const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'center'})}}
-async function openSub(name,f){SUB=name;FV=null;undo=[];drawSide(true);const on=$('side').querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});
+async function openSub(name,f){SUB=name;FV=null;drawSide(true);const on=$('side').querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});
   await syncFolder(true);let i=f?IMGS.findIndex(x=>x.f===f):-1;if(i<0)i=Math.max(0,IMGS.findIndex(x=>x.off==='0'));
   setImg(i<0?0:i)}
 function stepSub(d){const i=SUBS.findIndex(s=>s.name===SUB)+d;if(i>=0&&i<SUBS.length)openSub(SUBS[i].name)}
@@ -859,43 +869,88 @@ function hoverBox(){const x=cur();if(!x||!V.img||!mouse)return -1;const r=cv.get
 
 // ---------- saving ----------
 const chain={};
-function commit(x,boxes,noUndo){  // boxes: [{c,cx,cy,w,h,by}] -> save (in order per image)
-  const before=x.boxes.map(b=>({...b}));x.boxes=boxes;if(!noUndo){undo.push({sub:SUB,f:x.f,boxes:before});if(undo.length>100)undo.shift()}
+const bkey=b=>[b.c,(+b.cx).toFixed(6),(+b.cy).toFixed(6),(+b.w).toFixed(6),(+b.h).toFixed(6)].join('|');
+const plain=b=>({c:b.c,cx:b.cx,cy:b.cy,w:b.w,h:b.h});
+const hkey=()=>'mr_hist|'+ME+'|'+TOP;
+function loadHist(){try{HIST=JSON.parse(localStorage.getItem(hkey())||'{"u":[],"r":[]}')}catch(e){HIST={u:[],r:[]}}}
+function saveHist(){HIST.u=HIST.u.slice(-HMAX);HIST.r=HIST.r.slice(-HMAX);try{localStorage.setItem(hkey(),JSON.stringify(HIST))}catch(e){}}
+function diff(before,after){  // boxes only in after (add) / only in before (rem), counted per key
+  const cnt={};for(const b of before){const k=bkey(b);cnt[k]=(cnt[k]||0)+1}
+  const add=[];for(const b of after){const k=bkey(b);if(cnt[k])cnt[k]--;else add.push(plain(b))}
+  const cnt2={};for(const b of after){const k=bkey(b);cnt2[k]=(cnt2[k]||0)+1}
+  const rem=[];for(const b of before){const k=bkey(b);if(cnt2[k])cnt2[k]--;else rem.push(plain(b))}
+  return {add,rem}}
+// boxes: new list [{c,cx,cy,w,h,by,_from?}]  (_from = index of the same box before a move / class change)
+// o.before: list to diff against (default: current), o.hist: 'new' (default) | 'undo' | 'redo' | false
+function commit(x,boxes,o={}){
+  const before=(o.before||x.boxes).map(b=>({...b}));x.boxes=boxes;
+  const d=diff(before,boxes);
+  if(!d.add.length&&!d.rem.length){redraw();return}
+  const h=o.hist===undefined?'new':o.hist;
+  if(h){const ent={sub:SUB,f:x.f,add:d.add,rem:d.rem};
+    if(h==='new'){HIST.u.push(ent);HIST.r=[]}else if(h==='undo')HIST.r.push(ent);else HIST.u.push(ent);saveHist()}
   redraw();drawStrip();info();
   pending[x.f]=(pending[x.f]||0)+1;const sub=SUB,f=x.f;
   chain[f]=(chain[f]||Promise.resolve()).then(async()=>{
-    const send=x.boxes.map(b=>({c:b.c,x:b.cx-b.w/2,y:b.cy-b.h/2,w:b.w,h:b.h}));
+    const send=x.boxes.map(b=>{const r={c:b.c,x:b.cx-b.w/2,y:b.cy-b.h/2,w:b.w,h:b.h};if(Number.isInteger(b._from))r.from=b._from;return r});
     let r;try{r=await post('/api/save',{top:TOP,sub,f,base:x.ver,boxes:send})}catch(e){r={ok:false,err:'서버에 연결할 수 없습니다'}}
     if(r.ok){x.ver=r.ver;x.boxes=r.boxes}
     else if(r.conflict){x.ver=r.ver;x.boxes=r.boxes;toast(r.err,'#ff8f00e0',3000)}
     else toast('저장 실패: '+(r.err||''),'#c62828e0',3000);
     if(sub===SUB){redraw();drawStrip();info()}
   }).finally(()=>{pending[f]--;if(!pending[f])delete pending[f]})}
-function undoLast(){const u=undo.pop();if(!u)return toast('되돌릴 편집이 없습니다');
-  if(u.sub!==SUB)return toast('다른 폴더의 편집입니다. 그 폴더에서 되돌리세요');
-  const x=IMGS.find(y=>y.f===u.f);if(!x)return;commit(x,u.boxes,true);const i=IMGS.indexOf(x);if(i!==IDX)setImg(i);toast('되돌림')}
+// apply an edit backwards (undo: take out what it added, put back what it removed) or forwards (redo).
+// Only those boxes change, so other people's edits made since then stay.
+async function replay(which){
+  const from=which==='undo'?HIST.u:HIST.r,e=from[from.length-1];
+  if(!e)return toast(which==='undo'?'되돌릴 편집이 없습니다':'다시 할 편집이 없습니다');
+  if(e.sub!==SUB){if(!SUBS.some(s=>s.name===e.sub)){from.pop();saveHist();return toast('그 폴더가 없어졌습니다')}await openSub(e.sub,e.f)}
+  const i=IMGS.findIndex(y=>y.f===e.f);if(i<0){from.pop();saveHist();return toast('그 사진이 없어졌습니다')}
+  if(i!==IDX)setImg(i);
+  // every entry = what that change did; reversing it = take out its 'add', put back its 'rem'. The reversal's
+  // own diff goes on the other stack, so redo is the same operation applied to an undo.
+  const x=IMGS[i],take=e.add,put=e.rem;
+  const gone=new Set(),slots=[];
+  for(const t of take){const k=bkey(t),j=x.boxes.findIndex((b,jj)=>!gone.has(jj)&&bkey(b)===k);if(j>=0){gone.add(j);slots.push(j)}}
+  if(!slots.length&&take.length&&!put.length){from.pop();saveHist();return toast('이미 다른 사람이 바꿔서 되돌릴 것이 없습니다')}
+  // a box taken out and a box put back pair up in the same place (move / class change): keeps its author
+  const repl={};put.slice(0,slots.length).forEach((p,n)=>{repl[slots[n]]={...p,by:ME,_from:slots[n]}});
+  const out=[];x.boxes.forEach((b,j)=>{if(repl[j])out.push(repl[j]);else if(!gone.has(j))out.push({...b})});
+  for(const p of put.slice(slots.length))out.push({...p,by:ME});
+  from.pop();commit(x,out,{hist:which});toast(which==='undo'?'되돌림 (남은 '+HIST.u.length+')':'다시 함 (남은 '+HIST.r.length+')')}
+function delHover(){const i=hoverBox(),x=cur();if(!x||i<0)return toast('지울 박스 위에 마우스를 올리세요');commit(x,x.boxes.filter((_,j)=>j!==i))}
 
 // ---------- mouse ----------
-let drag=null,pan=null;
+let drag=null,pan=null,move=null;
+function endMove(cancel){const m=move;move=null;pending[m.x.f]--;if(!pending[m.x.f])delete pending[m.x.f];
+  if(cancel||!m.moved){m.x.boxes=m.before;redraw();return}
+  const boxes=m.x.boxes.map((b,j)=>j===m.i?{...b,_from:m.i}:b);commit(m.x,boxes,{before:m.before})}
 cv.addEventListener('mousedown',e=>{mouse={x:e.clientX,y:e.clientY};if(!V.img)return;e.preventDefault();
-  if(e.button===0){const p=toImg(e);drag={a:p,b:p}}
+  if(e.button===0){const p=toImg(e),i=e.shiftKey?-1:hoverBox(),x=cur();
+    if(i>=0&&x){move={x,i,a:p,before:x.boxes.map(b=>({...b})),moved:false};pending[x.f]=(pending[x.f]||0)+1}
+    else drag={a:p,b:p}}
   else pan={x:e.clientX,y:e.clientY,ox:V.ox,oy:V.oy,moved:false,btn:e.button}});
 const BIT=[1,4,2];
 window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
   if(pan&&!(e.buttons&(BIT[pan.btn]||0))){pan=null;return}   // button released outside the window
   if(drag&&!(e.buttons&1)){drag=null;redraw();return}
+  if(move&&!(e.buttons&1)){endMove(true);return}
+  if(move){const p=toImg(e),o=move.before[move.i],dx=(p.x-move.a.x)/V.W,dy=(p.y-move.a.y)/V.H;
+    if(Math.abs(dx*V.W*V.s)+Math.abs(dy*V.H*V.s)>3)move.moved=true;
+    if(move.moved){const cx=Math.min(1-o.w/2,Math.max(o.w/2,o.cx+dx)),cy=Math.min(1-o.h/2,Math.max(o.h/2,o.cy+dy));
+      move.x.boxes=move.before.map((b,j)=>j===move.i?{...b,cx,cy}:b);redraw()}return}
   if(drag){drag.b=toImg(e);redraw()}
   else if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.abs(dx)+Math.abs(dy)>3)pan.moved=true;
     if(pan.moved){V.ox=pan.ox+dx;V.oy=pan.oy+dy;redraw()}}
-  else if(V.img&&e.target===cv)redraw()});
+  else if(V.img&&e.target===cv){cv.style.cursor=!e.shiftKey&&hoverBox()>=0?'move':'crosshair';redraw()}});
 window.addEventListener('mouseup',e=>{mouse={x:e.clientX,y:e.clientY};  // act on where the click happened
+  if(move){endMove(false);return}
   if(drag){const b=norm(drag);drag=null;const x=cur();
     if(x&&V.img&&b.w*V.s>=6&&b.h*V.s>=6&&CL[cls]){
       commit(x,[...x.boxes,{c:CL[cls].id,cx:(b.x+b.w/2)/V.W,cy:(b.y+b.h/2)/V.H,w:b.w/V.W,h:b.h/V.H,by:ME}])}
     else redraw()}
-  if(pan){const p=pan;pan=null;
-    if(!p.moved&&p.btn===2){const i=hoverBox(),x=cur();if(x&&i>=0)commit(x,x.boxes.filter((_,j)=>j!==i))}}});
-window.addEventListener('blur',()=>{if(drag||pan){drag=null;pan=null;redraw()}});
+  if(pan)pan=null});
+window.addEventListener('blur',()=>{if(move)endMove(true);if(drag||pan){drag=null;pan=null;redraw()}});
 cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.addEventListener('wheel',e=>{if(!V.img)return;e.preventDefault();const r=cv.getBoundingClientRect(),cx=e.clientX-r.left,cy=e.clientY-r.top;
   const lo=Math.min(cv.width/V.W,cv.height/V.H)*0.5,ns=Math.max(lo,Math.min(8,V.s*(e.deltaY<0?1.25:0.8)));
@@ -907,19 +962,22 @@ window.addEventListener('resize',()=>{fit();redraw()});
 document.addEventListener('keydown',e=>{
   if(e.target.tagName==='INPUT'||$('login').style.display==='flex'||$('tops').style.display==='flex')return;
   const k=e.key;
-  if(k==='Escape'){show('help',false);show('logv',false);if(drag){drag=null;redraw()}return}
+  if(k==='Escape'){show('help',false);show('logv',false);if(move)endMove(true);if(drag){drag=null;redraw()}return}
   if(/^[0-9]$/.test(k)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=+k;const now=Date.now();
     if(i===0&&now-lastOne<700)i=10;lastOne=i===1?now:0;if(i===0)i=10;
     const c=CL[i-1];if(!c)return;const hv=hoverBox(),x=cur();
-    if(hv>=0&&x){if(x.boxes[hv].c!==c.id){const bs=x.boxes.map(b=>({...b}));bs[hv].c=c.id;commit(x,bs)}toast('박스 클래스 → '+(c.ko||c.id),c.color+'e0');return}
+    if(hv>=0&&x){if(x.boxes[hv].c!==c.id){const bs=x.boxes.map(b=>({...b}));bs[hv].c=c.id;bs[hv]._from=hv;commit(x,bs)}toast('박스 클래스 → '+(c.ko||c.id),c.color+'e0');return}
     cls=i-1;drawPal();localStorage.setItem('mr_cls',cls);toast(c.ko||c.id,c.color+'e0');return}
-  if(k==='Backspace'||((e.ctrlKey||e.metaKey)&&(k==='z'||k==='Z'))){e.preventDefault();undoLast();return}
+  const mod=e.ctrlKey||e.metaKey;
+  if(mod&&(k==='y'||k==='Y'||(e.shiftKey&&(k==='z'||k==='Z')))){e.preventDefault();replay('redo');return}
+  if(k==='Backspace'||(mod&&(k==='z'||k==='Z'))){e.preventDefault();replay('undo');return}
   if(e.ctrlKey||e.metaKey||e.altKey)return;
   if(k==='ArrowRight'||k==='d'||k==='D'){e.preventDefault();setImg(IDX+1)}
   else if(k==='ArrowLeft'||k==='a'||k==='A'){e.preventDefault();setImg(IDX-1)}
   else if(k==='ArrowDown'||k==='s'||k==='S'){e.preventDefault();stepSub(1)}
   else if(k==='ArrowUp'||k==='w'||k==='W'){e.preventDefault();stepSub(-1)}
   else if(k==='f'||k==='F'){fit();redraw()}
+  else if(k==='r'||k==='R'||k==='Delete'){delHover()}
   else if(k==='h'||k==='H'){show('help',$('help').style.display!=='flex')}});
 for(const id of ['help','logv'])$(id).onclick=e=>{if(e.target.id===id)show(id,false)};
 
@@ -942,7 +1000,7 @@ $('b_log').onclick=async e=>{e.currentTarget.blur();if(!SUB)return;const r=await
   let t=sessionStorage.getItem('mr_top');
   const r=await getj('/api/tops');CL=r.classes||[];
   if(!t||!r.tops.some(x=>x.name===t))t=await pickTop();
-  TOP=t;CLI={};for(const c of CL)CLI[c.id]=c;cls=Math.min(+(localStorage.getItem('mr_cls')||0),CL.length-1);drawPal();
+  TOP=t;loadHist();CLI={};for(const c of CL)CLI[c.id]=c;cls=Math.min(+(localStorage.getItem('mr_cls')||0),CL.length-1);drawPal();
   await loadSubs();
   if(!SUBS.length){$('msg').textContent='이 폴더 안에 하위 폴더가 없습니다';info();$('title').textContent=TOP+'  ('+ME+')';return}
   let pos={};try{pos=JSON.parse(localStorage.getItem('mr_pos_'+TOP)||'{}')}catch(e){}
