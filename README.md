@@ -19,23 +19,25 @@
 
 ## 설치 (처음 한 번)
 
+PowerShell 에서는 앞에 `.\` 를 꼭 붙여야 합니다 (`.\run.bat`). cmd 에서도 그대로 됩니다.
+
 ```bat
 git clone https://github.com/anthony0514/multi-reviewer.git
 cd multi-reviewer
-init.bat
+.\init.bat
 ```
 
-`init.bat` 이 하는 일:
+`.\init.bat` 이 하는 일:
 - `.venv` 가상환경을 만들고 `requirements.txt` 설치 (인터넷 필요)
 - 접속 비밀번호를 물어보고 `%USERPROFILE%\.c1_review\password.txt` 에 저장
-  (이미 있으면 건너뜀. 바꾸려면 `init.bat /password`)
+  (이미 있으면 건너뜀. 바꾸려면 `.\init.bat /password`)
 
-비밀번호 파일이 없으면 `run.bat` 이 실행되지 않습니다. (코드 안의 기본값 `123` 을 쓰지 않도록)
+비밀번호 파일이 없으면 `.\run.bat` 이 실행되지 않습니다. (코드 안의 기본값 `123` 을 쓰지 않도록)
 
 ## 실행
 
 ```bat
-run.bat D:\images
+.\run.bat D:\images
 ```
 
 이미지 상위 폴더 안에 날짜 폴더들이 있으면 됩니다.
@@ -48,10 +50,10 @@ D:\images\
 
 - `subcam` 이 있는 폴더만 날짜 폴더로 보입니다. `_` 나 `.` 으로 시작하는 폴더는 숨깁니다.
 - 결과는 각 날짜 폴더 안 `<날짜>_불량\` 에 저장됩니다 (`GT_main_c1`, `special_defects`, `labels`).
-- 결과를 다른 곳에 모으기: `run.bat D:\images --out-base E:\결과` (→ `E:\결과\20261122`)
-- 날짜 폴더 하나만 바로 열기: `run.bat D:\images\20261122`
-- 포트 / 주소: `set PORT=9000` , `set HOST=127.0.0.1` 한 뒤 `run.bat ...` (기본 8765, 0.0.0.0)
-- `run.bat` 창을 닫으면 서버가 꺼집니다. 계속 켜두려면 창을 그대로 두세요.
+- 결과를 다른 곳에 모으기: `.\run.bat D:\images --out-base E:\결과` (→ `E:\결과\20261122`)
+- 날짜 폴더 하나만 바로 열기: `.\run.bat D:\images\20261122`
+- 포트 / 주소 (기본 8765, 0.0.0.0): PowerShell 은 `$env:PORT=9000` , cmd 는 `set PORT=9000` 한 뒤 `.\run.bat ...` (주소는 `HOST`)
+- `.\run.bat` 창을 닫으면 서버가 꺼집니다. 계속 켜두려면 창을 그대로 두세요.
 - 처음 실행할 때 Windows 방화벽이 물어보면 "허용" 을 눌러야 다른 PC 가 접속할 수 있습니다.
 
 ## 접속
@@ -64,7 +66,7 @@ D:\images\
 3. 위쪽 `📅 날짜` 버튼으로 다른 날짜로 바꿉니다. 새로고침(F5) 하면 보던 날짜로 돌아갑니다.
 
 도메인 이름으로 접속하면 그 이름을 허용해야 합니다:
-`run.bat D:\images --allow-host review.회사.com` (또는 `%USERPROFILE%\.c1_review\allow_hosts.txt` 에 한 줄씩).
+`.\run.bat D:\images --allow-host review.회사.com` (또는 `%USERPROFILE%\.c1_review\allow_hosts.txt` 에 한 줄씩).
 IP 주소, 점 없는 서버 이름, `*.ts.net` 은 설정 없이 됩니다.
 
 ## 여러 명 작업

@@ -53,7 +53,7 @@ echo  저장했습니다: %PWFILE%
 
 :done
 echo.
-echo  준비 끝. 실행:  run.bat D:\이미지폴더
+echo  준비 끝. 실행:  .\run.bat D:\이미지폴더
 pause
 exit /b 0
 

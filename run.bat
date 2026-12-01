@@ -12,8 +12,8 @@ set "PYTHONUTF8=1"
 if not defined PORT set "PORT=8765"
 if not defined HOST set "HOST=0.0.0.0"
 if "%~1"=="" (
-  echo  사용법: run.bat 이미지상위폴더 [추가 옵션]
-  echo  예:     run.bat D:\images
+  echo  사용법: .\run.bat 이미지상위폴더 [추가 옵션]
+  echo  예:     .\run.bat D:\images
   pause
   exit /b 1
 )
