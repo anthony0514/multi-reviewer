@@ -45,7 +45,7 @@ echo.
 echo  접속 비밀번호를 정합니다. 작업자들이 브라우저에서 입력할 비밀번호입니다.
 ".venv\Scripts\python.exe" -c "import getpass,pathlib,sys; p=pathlib.Path.home()/'.c1_review'; p.mkdir(exist_ok=True); a=getpass.getpass(' 비밀번호: ').strip(); b=getpass.getpass(' 한 번 더: ').strip(); sys.exit(2 if not a or a!=b else (p/'password.txt').write_text(a,encoding='utf-8') and 0)"
 if errorlevel 1 (
-  echo  비밀번호가 비었거나 서로 다릅니다. init.bat /password 로 다시 하세요.
+  echo  비밀번호가 비었거나 서로 다릅니다. .\init.bat /password 로 다시 하세요.
   pause
   exit /b 1
 )
@@ -53,7 +53,7 @@ echo  저장했습니다: %PWFILE%
 
 :done
 echo.
-echo  준비 끝. 실행:  run.bat D:\이미지폴더
+echo  준비 끝. images 폴더에 사진 폴더를 넣고 실행:  .\run.bat
 pause
 exit /b 0
 
