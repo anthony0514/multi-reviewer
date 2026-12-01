@@ -29,8 +29,13 @@ if not defined PY (
 )
 echo  사용 Python: %PY%
 echo  라벨링 서버를 시작합니다. 이 창을 닫으면 서버가 꺼집니다.
+echo  GitHub 에 새 코드가 올라오면 5분 안에 받아서 서버가 스스로 다시 시작합니다.
 echo.
-%PY% src\reviewer.py --host %HOST% --port %PORT% %*
-echo.
-echo  서버가 종료되었습니다. 위에 오류가 있으면 캡처해 두세요.
-pause
+rem 아래 블록은 cmd 가 한 번에 읽어 둡니다: 실행 중 git pull 로 이 파일이 바뀌어도 안전
+(
+  %PY% src\reviewer.py --host %HOST% --port %PORT% %*
+  echo.
+  echo  서버가 종료되었습니다. 위에 오류가 있으면 캡처해 두세요.
+  pause
+  exit /b
+)

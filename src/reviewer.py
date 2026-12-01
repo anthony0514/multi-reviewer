@@ -11,7 +11,7 @@ Run:  python src/reviewer.py [--port 8765] [--host 0.0.0.0]
 Everyone logs in with a name + the password in ~/.c1_review/password.txt (or C1_REVIEW_KEY / --key).
 Python standard library only.
 """
-import argparse, csv, hashlib, hmac, json, os, re, secrets, threading, time, unicodedata
+import argparse, csv, hashlib, hmac, json, os, re, secrets, subprocess, sys, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -396,6 +396,122 @@ def save_label(top, sub, rel, boxes, base, who):
     return {'ok': True, 'ver': new_ver, 'boxes': clean}
 
 
+# ---------------- self update: restart on code change, git pull, page version ----------------
+CODE = Path(__file__).resolve()
+BUILD = hashlib.sha1(CODE.read_bytes()).hexdigest()[:10]   # code this process runs
+RESTART_CODE = 3                                           # child exit code = "start me again"
+_STOP = {'restart': False}
+
+
+def build_tag():
+    """Version the pages compare: running code + classes.json (pages reload when either changes)."""
+    try:
+        c = hashlib.sha1((TOOL_DIR / 'classes.json').read_bytes()).hexdigest()[:6]
+    except OSError:
+        c = '-'
+    return f'{BUILD}.{c}'
+
+
+def _code_sig():
+    st = CODE.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+def watch_code(srv):
+    """When reviewer.py changes (git pull, edit): check it compiles, then stop so the supervisor starts it again.
+    A file with errors is left alone and the current server keeps running."""
+    seen = _code_sig()
+    while True:
+        time.sleep(2)
+        try:
+            now = _code_sig()
+        except OSError:
+            continue
+        if now == seen:
+            continue
+        time.sleep(1.5)  # let the writer finish
+        try:
+            seen = _code_sig()
+            new = CODE.read_bytes()
+            compile(new, str(CODE), 'exec')
+        except (OSError, SyntaxError, ValueError) as e:
+            log(f'코드가 바뀌었지만 오류가 있어 다시 시작하지 않습니다 (지금 서버 유지): {e}')
+            continue
+        if hashlib.sha1(new).hexdigest()[:10] == BUILD:
+            continue  # same content (touched only)
+        log('코드가 바뀌어 서버를 다시 시작합니다...')
+        _STOP['restart'] = True
+        srv.shutdown()
+        return
+
+
+def git(*args, timeout=90):
+    return subprocess.run(['git', '-C', str(BASE), *args], capture_output=True, text=True,
+                          encoding='utf-8', errors='replace', timeout=timeout)
+
+
+def git_pull_once():
+    """Fast-forward to the upstream branch when it has new commits. Returns a short message or ''."""
+    if not (BASE / '.git').exists():
+        return ''
+    if git('fetch', '--quiet').returncode:
+        return ''
+    head = git('rev-parse', 'HEAD').stdout.strip()
+    up = git('rev-parse', '@{u}').stdout.strip()
+    if not up or not head or head == up:
+        return ''
+    if git('merge-base', 'HEAD', '@{u}').stdout.strip() != head:
+        return '자동 업데이트 건너뜀: 이 PC 에만 있는 커밋이 있습니다 (git status 확인)'
+    r = git('pull', '--ff-only', '--quiet')
+    if r.returncode:
+        return '자동 업데이트 실패: ' + (r.stderr.strip().splitlines() or ['?'])[-1][:200]
+    return f'자동 업데이트: {head[:7]} -> {up[:7]}'
+
+
+def auto_pull(every):
+    while True:
+        time.sleep(every)
+        try:
+            msg = git_pull_once()
+        except FileNotFoundError:
+            log('git 을 찾을 수 없어 자동 업데이트를 끕니다')
+            return
+        except (OSError, subprocess.SubprocessError) as e:
+            msg = f'자동 업데이트 확인 실패: {e}'
+        if msg:
+            log(msg)
+
+
+def supervise(argv):
+    """run.bat starts this: run the server as a child process and start it again whenever it asks
+    (code changed). If new code fails to start, try again every 30 s (pulling fixes) instead of giving up."""
+    restarted = False
+    while True:
+        t0 = time.time()
+        try:
+            rc = subprocess.call([sys.executable, str(CODE), '--child', *argv])
+        except KeyboardInterrupt:
+            return 0
+        if rc == RESTART_CODE:
+            print(time.strftime('%H:%M:%S'), '새 코드로 다시 시작합니다', flush=True)
+            restarted = True
+            continue
+        if restarted and rc not in (0, None) and time.time() - t0 < 60:
+            print(time.strftime('%H:%M:%S'), f'새 코드가 시작되지 않았습니다 (종료 코드 {rc}). 30초 뒤 업데이트를 확인하고 다시 시도합니다',
+                  flush=True)
+            try:
+                time.sleep(30)
+                msg = git_pull_once()
+                if msg:
+                    print(time.strftime('%H:%M:%S'), msg, flush=True)
+            except KeyboardInterrupt:
+                return 0
+            except (OSError, subprocess.SubprocessError):
+                pass
+            continue
+        return rc
+
+
 # ---------------- protection for a server reachable from other PCs ----------------
 SESSION_DAYS = 30
 LOGIN_FAIL_MAX, LOGIN_FAIL_LOCK = 5, 15 * 60      # 5 wrong passwords from one person -> 15 min lock
@@ -605,7 +721,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, PAGE, 'text/html; charset=utf-8')
         if path == '/api/status':
             who = self._who()
-            return self._send(200, {'authed': bool(who), 'me': who})
+            return self._send(200, {'authed': bool(who), 'me': who, 'build': build_tag()})
         who = self._who()
         if not who:
             return self._send(401, {'err': 'login required'})
@@ -628,8 +744,8 @@ class H(BaseHTTPRequestHandler):
         if path == '/api/folder':
             ACTIVE.setdefault((top, sub), {})[who] = time.time()
             if arg('v') and arg('v') == folder_signature(top, sub):
-                return self._send(200, {'ok': True, 'same': True})
-            return self._send(200, folder_view(top, sub))
+                return self._send(200, {'ok': True, 'same': True, 'build': build_tag()})
+            return self._send(200, dict(folder_view(top, sub), build=build_tag()))
         if path == '/api/log':
             _, ents = read_log(top, sub)
             return self._send(200, {'ok': True, 'log': [{k: e.get(k) for k in ('t', 'who', 'img', 'action', 'added', 'removed')}
@@ -812,14 +928,22 @@ function stepSub(d){const i=SUBS.findIndex(s=>s.name===SUB)+d;if(i>=0&&i<SUBS.le
 // ---------- live sync ----------
 const pending={};  // f -> save in progress (sync leaves that image alone)
 let syncing=false;
+// new server version (code / classes changed): reload once nothing is being saved or dragged
+let BUILD0='',reloadT=null,offline=0;
+function checkBuild(b){if(!b)return;if(!BUILD0){BUILD0=b;return}
+  if(b===BUILD0||reloadT)return;toast('새 버전으로 업데이트되었습니다. 잠시 뒤 새로고침합니다...','#1565c0e0',600000);
+  reloadT=setInterval(()=>{if(Object.keys(pending).length||drag||move||pan)return;clearInterval(reloadT);savePos();location.reload()},500)}
 async function syncFolder(full){if(!SUB||syncing&&!full)return;syncing=true;
   try{const r=await getj('/api/folder?'+qs({top:TOP,sub:SUB,v:full||!FV?'':FV.v}));
+    if(offline>=2)toast('서버에 다시 연결되었습니다','#2e7d32e0',1500);offline=0;
+    checkBuild(r.build);
     if(!r.ok||r.same)return;
     if(r.top!==TOP||r.sub!==SUB)return;
     const old={};for(const x of IMGS)old[x.f]=x;
     FV=r;IMGS=r.images.map(x=>{const o=old[x.f];if(o&&pending[x.f])return o;return x});
     drawStrip();redraw();info()}
-  catch(e){}finally{syncing=false}}
+  catch(e){if(++offline===2)toast('서버에 연결할 수 없습니다. 다시 시작 중일 수 있습니다...','#ff8f00e0',600000)}
+  finally{syncing=false}}
 setInterval(()=>{if(!document.hidden)syncFolder(false)},3000);
 setInterval(()=>{if(!document.hidden&&TOP)loadSubs(true)},10000);
 
@@ -893,7 +1017,10 @@ function commit(x,boxes,o={}){
   pending[x.f]=(pending[x.f]||0)+1;const sub=SUB,f=x.f;
   chain[f]=(chain[f]||Promise.resolve()).then(async()=>{
     const send=x.boxes.map(b=>{const r={c:b.c,x:b.cx-b.w/2,y:b.cy-b.h/2,w:b.w,h:b.h};if(Number.isInteger(b._from))r.from=b._from;return r});
-    let r;try{r=await post('/api/save',{top:TOP,sub,f,base:x.ver,boxes:send})}catch(e){r={ok:false,err:'서버에 연결할 수 없습니다'}}
+    let r=null;  // server restarting (update): keep trying for ~3 minutes so the edit is not lost
+    for(let t=0;t<90&&!r;t++){try{r=await post('/api/save',{top:TOP,sub,f,base:x.ver,boxes:send})}
+      catch(e){if(t===0)toast('서버에 연결할 수 없습니다. 저장을 다시 시도합니다...','#ff8f00e0',4000);await new Promise(z=>setTimeout(z,2000))}}
+    if(!r)r={ok:false,err:'서버에 연결할 수 없습니다'};
     if(r.ok){x.ver=r.ver;x.boxes=r.boxes}
     else if(r.conflict){x.ver=r.ver;x.boxes=r.boxes;toast(r.err,'#ff8f00e0',3000)}
     else toast('저장 실패: '+(r.err||''),'#c62828e0',3000);
@@ -995,7 +1122,7 @@ $('b_log').onclick=async e=>{e.currentTarget.blur();if(!SUB)return;const r=await
 
 // ---------- boot ----------
 (async()=>{
-  const s=await getj('/api/status');ME=s.me||'';
+  const s=await getj('/api/status');ME=s.me||'';BUILD0=s.build||'';
   if(!s.authed)await login();
   let t=sessionStorage.getItem('mr_top');
   const r=await getj('/api/tops');CL=r.classes||[];
@@ -1018,7 +1145,13 @@ def main():
     ap.add_argument('--allow-host', action='append', default=[],
                     help='extra host name allowed in the Host header (besides localhost, *.ts.net, IPs)')
     ap.add_argument('--allow-funnel', action='store_true', help='also answer tailscale funnel (public) requests')
+    ap.add_argument('--pull-every', type=float, default=5,
+                    help='minutes between automatic "git pull" checks (0 = off). New code restarts the server')
+    ap.add_argument('--no-restart', action='store_true', help='run the server directly (no automatic restart)')
+    ap.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if not a.child and not a.no_restart:
+        raise SystemExit(supervise([x for x in sys.argv[1:]]))
     APP['key'] = (a.key if a.key is not None else default_key()).strip()
     if not APP['key']:
         print(f'오류: 비밀번호가 없습니다. init.bat 을 실행하거나 {KEY_FILE} 를 만드세요')
@@ -1039,10 +1172,19 @@ def main():
     if APP['allow_hosts']:
         print('허용된 외부 주소: ' + ', '.join(APP['allow_hosts']))
     print(f'접속: http://127.0.0.1:{a.port}/  (다른 PC: http://이PC의IP:{a.port}/)  이 창을 닫으면 서버가 꺼집니다')
+    print(f'버전 {BUILD}' + (f'  ·  자동 업데이트: {a.pull_every:g}분마다 git pull' if a.pull_every > 0 else '  ·  자동 업데이트 꺼짐'),
+          flush=True)
+    if a.child:
+        threading.Thread(target=watch_code, args=(srv,), daemon=True).start()
+        if a.pull_every > 0:
+            threading.Thread(target=auto_pull, args=(a.pull_every * 60,), daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    srv.server_close()
+    if _STOP['restart']:
+        raise SystemExit(RESTART_CODE)
 
 
 if __name__ == '__main__':
