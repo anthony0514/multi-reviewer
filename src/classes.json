@@ -1,0 +1,26 @@
+{
+ "main": [
+  {"id": "pothole", "ko": "포트홀", "en": "Pothole", "color": "#ff4081"},
+  {"id": "longitudinal_crack", "ko": "종방향 균열", "en": "Longitudinal crack", "color": "#ff5252"},
+  {"id": "transverse_crack", "ko": "횡방향 균열", "en": "Transverse crack", "color": "#ffab40"},
+  {"id": "block_crack", "ko": "블록 균열", "en": "Block crack", "color": "#b2ff59"},
+  {"id": "alligator_crack", "ko": "거북등 균열", "en": "Alligator crack", "color": "#ffd740"},
+  {"id": "joint_crack", "ko": "이음부 균열", "en": "Joint crack", "color": "#40c4ff"},
+  {"id": "other_crack", "ko": "기타 균열", "en": "Other crack", "color": "#b388ff"},
+  {"id": "water_ponding", "ko": "물고임", "en": "Water ponding", "color": "#18ffff"},
+  {"id": "rutting", "ko": "러팅", "en": "Rutting", "color": "#e040fb"},
+  {"id": "patching", "ko": "패칭", "en": "Patching", "color": "#ffffff"}
+ ],
+ "sub": [
+  {"id": "pothole", "ko": "포트홀", "en": "Pothole", "color": "#ff4081"},
+  {"id": "longitudinal_crack", "ko": "종방향 균열", "en": "Longitudinal crack", "color": "#ff5252"},
+  {"id": "transverse_crack", "ko": "횡방향 균열", "en": "Transverse crack", "color": "#ffab40"},
+  {"id": "block_crack", "ko": "블록 균열", "en": "Block crack", "color": "#b2ff59"},
+  {"id": "alligator_crack", "ko": "거북등 균열", "en": "Alligator crack", "color": "#ffd740"},
+  {"id": "joint_crack", "ko": "이음부 균열", "en": "Joint crack", "color": "#40c4ff"},
+  {"id": "other_crack", "ko": "기타 균열", "en": "Other crack", "color": "#b388ff"},
+  {"id": "water_ponding", "ko": "물고임", "en": "Water ponding", "color": "#18ffff"},
+  {"id": "rutting", "ko": "러팅", "en": "Rutting", "color": "#e040fb"},
+  {"id": "patching", "ko": "패칭", "en": "Patching", "color": "#ffffff"}
+ ]
+}
