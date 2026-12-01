@@ -7,13 +7,25 @@
 
 | 경로 | 내용 |
 |---|---|
+| `init.sh` | 처음 한 번: 가상환경 + 패키지 설치 |
 | `run.sh` | 서버 실행 스크립트 |
+| `requirements.txt` | PPT 기능용 패키지 (본체는 표준 라이브러리만) |
 | `src/c1_review.py` | 도구 본체 (Python 표준 라이브러리만 사용) |
 | `src/classes.json` | 라벨 클래스 목록 (여기서 수정) |
 | `src/make_ppt.py` | 불량 PPT 만들기 (`pip install python-pptx` 필요) |
 | `docs/사용법_도구.txt` | 화면 사용법, 단축키 |
 
 필요한 것: Python 3.9 이상.
+
+## 설치
+
+```bash
+git clone https://github.com/<계정>/multi-reviewer.git
+cd multi-reviewer
+./init.sh          # .venv 만들고 requirements.txt 설치 (PPT 기능용)
+```
+
+`run.sh` 는 `.venv` 가 있으면 그 파이썬을 씁니다.
 
 ## 처음 한 번: 접속 비밀번호
 

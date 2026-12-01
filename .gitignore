@@ -4,3 +4,4 @@ __pycache__/
 ._*
 *.log
 *_백업_*
+.venv/

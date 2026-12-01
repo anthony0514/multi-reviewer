@@ -1,0 +1,3 @@
+# 도구 본체(c1_review.py)는 표준 라이브러리만 씁니다. 아래는 PPT 만들기(make_ppt.py)용입니다.
+python-pptx>=0.6.21
+Pillow>=9.0
