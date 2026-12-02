@@ -229,30 +229,33 @@ def log_file(top, sub):
     return LOGS / top / sub / 'edits.jsonl'
 
 
-def checks_file(top, sub):
-    return LOGS / top / sub / 'checks.json'
+def checks_file(top):
+    return LOGS / top / 'checks.json'
 
 
-def read_checks(top, sub):
-    """{who: {image: time checked}} - each person's own "I looked at this image" marks (V key)."""
+def read_checks(top):
+    """{who: {sub folder: time checked}} - each person's own "I finished this folder" marks (V key)."""
     try:
-        d = json.loads(checks_file(top, sub).read_text(encoding='utf-8'))
+        d = json.loads(checks_file(top).read_text(encoding='utf-8'))
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def set_check(top, sub, rel, who, on):
-    if image_path(top, sub, rel) is None:
-        return {'ok': False, 'err': '그런 사진이 없습니다'}
-    with folder_lock(top, sub):
-        d = read_checks(top, sub)
+_CHK_LOCK = threading.Lock()
+
+
+def set_check(top, sub, who, on):
+    if sub_dir(top, sub) is None:
+        return {'ok': False, 'err': '그런 폴더가 없습니다'}
+    with _CHK_LOCK:
+        d = read_checks(top)
         mine = d.setdefault(who, {})
         if on:
-            mine[rel] = time.strftime('%Y-%m-%d %H:%M:%S')
+            mine[sub] = time.strftime('%Y-%m-%d %H:%M:%S')
         else:
-            mine.pop(rel, None)
-        p = checks_file(top, sub)
+            mine.pop(sub, None)
+        p = checks_file(top)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix('.tmp')
         tmp.write_text(json.dumps(d, ensure_ascii=False, indent=0), encoding='utf-8')
@@ -862,11 +865,11 @@ class H(BaseHTTPRequestHandler):
         if path == '/api/subs':
             if top not in list_tops():
                 return self._send(404, {'err': 'no such folder'})
-            subs = []
+            subs, mine = [], read_checks(top).get(who, {})
             for s in list_subs(top):
                 d = dict(sub_summary(top, s))
                 d['who'] = active_names(lambda k, s=s: k == (top, s))
-                d['n_chk'] = len(read_checks(top, s).get(who, {}))
+                d['chk'] = s in mine
                 subs.append(d)
             return self._send(200, {'ok': True, 'subs': subs})
         if sub_dir(top, sub) is None:
@@ -874,8 +877,7 @@ class H(BaseHTTPRequestHandler):
         if path == '/api/folder':
             ACTIVE.setdefault((top, sub), {})[who] = time.time()
             WHERE[who] = (top, sub, arg('f'), time.time())
-            extra = {'build': build_tag(), 'here': here(top, sub, who),
-                     'checked': sorted(read_checks(top, sub).get(who, {}))}
+            extra = {'build': build_tag(), 'here': here(top, sub, who)}
             if arg('v') and arg('v') == folder_signature(top, sub):
                 return self._send(200, dict(ok=True, same=True, **extra))
             return self._send(200, dict(folder_view(top, sub), **extra))
@@ -930,7 +932,7 @@ class H(BaseHTTPRequestHandler):
         if path == '/api/check':
             nf = lambda k: unicodedata.normalize('NFC', str(body.get(k) or ''))
             try:
-                r = set_check(nf('top'), nf('sub'), nf('f'), who, bool(body.get('on')))
+                r = set_check(nf('top'), nf('sub'), who, bool(body.get('on')))
             except OSError as e:
                 log(f'체크 저장 실패 ({who}): {e}')
                 r = {'ok': False, 'err': '체크를 저장하지 못했습니다 (파일 오류)'}
@@ -966,11 +968,10 @@ button{font:inherit;cursor:pointer}
 #strip button.on{background:#1e88e5;color:#fff;border-color:#1e88e5}
 #strip button .c{color:#81c784;font-weight:700;margin-left:4px}#strip button.on .c{color:#fff}
 #strip button.ctr{outline:1px solid #ffd54f}
-#stripRow{flex:none;display:flex;align-items:stretch;background:#1a1f22;border-bottom:1px solid #333}
-#stripRow #strip{flex:1;border-bottom:none;min-width:0}
-#sortSel{flex:none;margin:4px 0 4px 6px;background:#263238;color:#cfd8dc;border:1px solid #455a64;border-radius:4px;font-size:12px}
-#strip button.chk{background:#1b5e20;border-color:#43a047;color:#c8e6c9}#strip button.chk.on{background:#1e88e5;border-color:#66bb6a}
-#strip button .k{color:#a5d6a7;margin-right:3px}#side .it .chk{color:#a5d6a7}
+#sideH{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;padding:5px 8px;background:#1b2226;border-bottom:1px solid #333}
+#sortSel{background:#263238;color:#cfd8dc;border:1px solid #455a64;border-radius:4px;font-size:12px}
+#chkN{color:#a5d6a7;font-size:12px}
+#side .it.chk{background:#13261a}#side .it.chk.on{background:#0d47a1}#side .it .k{color:#81c784;margin-right:4px}
 #pal{flex:none;display:flex;gap:3px;padding:4px 6px;overflow-x:auto;background:#1a1f22;border-bottom:1px solid #333}
 #pal span{flex:none;padding:0 7px;border-radius:3px;border:1px solid #555;cursor:pointer;color:#ccc;white-space:nowrap;font-size:12px}
 #pal span.on{color:#000;font-weight:700}
@@ -998,9 +999,10 @@ button{font:inherit;cursor:pointer}
   <button class="tb" id="b_people" title="지금 접속한 사람과 보고 있는 사진">👥</button>
   <button class="tb" id="b_me" title="내 정보 / 로그아웃">👤</button>
   <button class="tb" id="b_help" title="단축키 (H)">❓</button></div>
-<div id="side"></div>
-<div id="mainA"><div id="stripRow"><select id="sortSel" title="사진 정렬">
-  <option value="name">이름순</option><option value="box">박스 많은순</option><option value="unchk">미확인 먼저</option></select><div id="strip"></div></div><div id="pal"></div>
+<div id="side"><div id="sideH"><select id="sortSel" title="폴더 정렬">
+  <option value="name">이름순</option><option value="box">박스 많은순</option><option value="unchk">미확인 먼저</option></select>
+  <span id="chkN"></span></div><div id="sideL"></div></div>
+<div id="mainA"><div id="strip"></div><div id="pal"></div>
   <div id="view"><canvas id="cv"></canvas><div id="msg">불러오는 중...</div></div>
   <div id="info"></div></div>
 <div id="toast"></div>
@@ -1021,8 +1023,8 @@ button{font:inherit;cursor:pointer}
 <tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
 <tr><td>Z, Backspace</td><td>내 편집 되돌리기 (100개까지, 다른 폴더 것도)</td></tr>
 <tr><td>Y</td><td>되돌린 것 다시 하기 (100개까지)</td></tr>
-<tr><td>V</td><td>이 사진 "확인함" 체크 / 해제 (나만의 표시, 폴더별 저장)</td></tr>
-<tr><td>정렬 (사진 띠 왼쪽)</td><td>이름순 / 박스 많은순 / 미확인 먼저. A D 도 이 순서로 움직임</td></tr>
+<tr><td>V</td><td>지금 폴더 "확인함" 체크 / 해제 (사람마다 따로)</td></tr>
+<tr><td>정렬 (폴더 목록 위)</td><td>폴더 이름순 / 박스 많은순 / 미확인 먼저. W S 도 이 순서로 움직임</td></tr>
 <tr><td>H</td><td>이 도움말</td></tr></table>
 <p style="color:#90a4ae">고치면 바로 저장됩니다 (사진 옆 YOLO txt). 누구나 모든 박스를 고칠 수 있고, 누가 고쳤는지는 logs 에 남습니다.
 박스 옆 이름 = 그 박스를 그린 사람. 다른 사람이 고친 내용은 3초 안에 보입니다.</p></div></div>
@@ -1066,7 +1068,7 @@ function pickTop(){return new Promise(async res=>{show('tops',true);$('t_me').te
 
 // ---------- state ----------
 let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,lastOne=0,HERE=[];
-let CHK=new Set(),SORT=localStorage.getItem('mr_sort')||'name';  // my checked images in this folder (V), strip order
+let CHK=new Set(),SORT=localStorage.getItem('mr_sort')||'name',ORDER=[];  // my checked folders (V), folder list order
 let HIST={u:[],r:[]};const HMAX=100;  // my own edits: undo / redo, 100 each, kept in this browser per name + folder
 const V={img:null,s:1,ox:0,oy:0,W:0,H:0,f:''};
 const cv=$('cv'),view=$('view');
@@ -1074,12 +1076,21 @@ const cur=()=>IMGS[IDX];
 const clsOf=id=>CLI[id]||{id,ko:id,color:'#9e9e9e'};
 function savePos(){if(TOP&&SUB)localStorage.setItem('mr_pos_'+TOP,JSON.stringify({sub:SUB,f:cur()?cur().f:''}))}
 
-async function loadSubs(keep){const r=await getj('/api/subs?'+qs({top:TOP}));if(!r.ok)return;SUBS=r.subs;drawSide(keep)}
-function drawSide(keep){const S=$('side'),st=S.scrollTop;S.textContent='';
-  for(const s of SUBS){const d=document.createElement('div');d.className='it'+(s.name===SUB?' on':'');
-    d.innerHTML=`<span class="n">${esc(s.name)}</span><small>${s.n_lab?`<span class="lab">라벨 ${s.n_lab}/${s.n_img}장 · ${s.n_box}박스</span>`:`사진 ${s.n_img}장`}${s.n_chk?` · <span class="chk">✔ ${s.n_chk}/${s.n_img}</span>`:''}${s.who.length?` · <span class="act">● ${esc(s.who.join(', '))}</span>`:''}</small>`;
-    d.onclick=()=>openSub(s.name);S.appendChild(d)}
-  if(keep)S.scrollTop=st;else{const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'center'})}}
+async function loadSubs(keep){const r=await getj('/api/subs?'+qs({top:TOP}));if(!r.ok)return;
+  SUBS=r.subs;if(!chkBusy)CHK=new Set(SUBS.filter(s=>s.chk).map(s=>s.name));sortSubs(!ORDER.length);drawSide(keep)}
+// folder list order. The order is only recomputed when the sort is chosen (or first load), so checking a folder
+// does not make the list jump under the mouse; W / S follow the list as shown.
+function sortSubs(recompute){
+  if(recompute){const by={box:(a,b)=>b.n_box-a.n_box,unchk:(a,b)=>(CHK.has(a.name)?1:0)-(CHK.has(b.name)?1:0)}[SORT];
+    const nm=(a,b)=>a.name<b.name?-1:a.name>b.name?1:0;ORDER=SUBS.slice().sort((a,b)=>(by?by(a,b):0)||nm(a,b)).map(s=>s.name)}
+  const pos={};ORDER.forEach((n,i)=>pos[n]=i);
+  SUBS=SUBS.map((s,i)=>({s,i})).sort((a,b)=>(pos[a.s.name]??1e9)-(pos[b.s.name]??1e9)||a.i-b.i).map(x=>x.s)}
+function drawSide(keep){const S=$('side'),L=$('sideL'),st=S.scrollTop;L.textContent='';
+  for(const s of SUBS){const d=document.createElement('div');const ck=CHK.has(s.name);d.className='it'+(s.name===SUB?' on':'')+(ck?' chk':'');
+    d.innerHTML=`<span class="n">${ck?'<span class="k">✔</span>':''}${esc(s.name)}</span><small>${s.n_lab?`<span class="lab">라벨 ${s.n_lab}/${s.n_img}장 · ${s.n_box}박스</span>`:`사진 ${s.n_img}장`}${s.who.length?` · <span class="act">● ${esc(s.who.join(', '))}</span>`:''}</small>`;
+    d.onclick=()=>openSub(s.name);L.appendChild(d)}
+  $('chkN').textContent=`✔ ${SUBS.filter(s=>CHK.has(s.name)).length}/${SUBS.length} 확인`;
+  if(keep)S.scrollTop=st;else{const on=L.querySelector('.on');if(on)on.scrollIntoView({block:'center'})}}
 async function openSub(name,f){SUB=name;FV=null;drawSide(true);const on=$('side').querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});
   await syncFolder(true);const i=f?IMGS.findIndex(x=>x.f===f):-1;  // a new folder always starts at the first image
   setImg(i<0?0:i);if(i<0)$('strip').scrollLeft=0}
@@ -1098,47 +1109,39 @@ async function syncFolder(full){if(!SUB||syncing&&!full)return;syncing=true;
     if(offline>=2)toast('서버에 다시 연결되었습니다','#2e7d32e0',1500);offline=0;
     checkBuild(r.build);
     if(r.here&&JSON.stringify(r.here)!==JSON.stringify(HERE)){HERE=r.here;if(r.same)drawStrip()}
-    if(r.same&&r.checked&&!chkBusy){const c=new Set(r.checked);if(c.size!==CHK.size||[...c].some(f=>!CHK.has(f))){CHK=c;sortImgs(cur()&&cur().f);drawStrip();info()}}
     if(!r.ok||r.same)return;
     if(r.top!==TOP||r.sub!==SUB)return;
     const old={};for(const x of IMGS)old[x.f]=x;
-    const keep=cur()?cur().f:null;
     FV=r;IMGS=r.images.map((x,i)=>{const o=old[x.f];const y=o&&pending[x.f]?o:x;y.n=i+1;return y});
-    if(r.checked&&!chkBusy)CHK=new Set(r.checked);
-    sortImgs(keep);drawStrip();redraw();info()}
+    drawStrip();redraw();info()}
   catch(e){if(++offline===2)toast('서버에 연결할 수 없습니다. 다시 시작 중일 수 있습니다...','#ff8f00e0',600000)}
   finally{syncing=false}}
 setInterval(()=>{if(!document.hidden)syncFolder(false)},3000);
 setInterval(()=>{if(!document.hidden&&TOP)loadSubs(true)},10000);
 
-// ---------- my checks (V) / sort ----------
+// ---------- my checks (V, per folder) / folder sort ----------
 let chkBusy=0;
-// order IMGS by the chosen sort; keep showing image f. x.n = number in name order (stays the same)
-function sortImgs(f){const by={name:(a,b)=>a.n-b.n,box:(a,b)=>b.boxes.length-a.boxes.length||a.n-b.n,
-    unchk:(a,b)=>(CHK.has(a.f)?1:0)-(CHK.has(b.f)?1:0)||a.n-b.n}[SORT]||((a,b)=>a.n-b.n);
-  IMGS.sort(by);if(f){const i=IMGS.findIndex(x=>x.f===f);if(i>=0)IDX=i}}
 $('sortSel').value=SORT;
-$('sortSel').onchange=e=>{SORT=e.target.value;localStorage.setItem('mr_sort',SORT);e.target.blur();sortImgs(cur()&&cur().f);drawStrip();info()};
-async function toggleCheck(){const x=cur();if(!x)return;const on=!CHK.has(x.f),sub=SUB;
-  if(on)CHK.add(x.f);else CHK.delete(x.f);drawStrip();info();toast(on?'✔ 확인':'확인 해제',on?'#2e7d32e0':'#000c');
-  chkBusy++;try{const r=await post('/api/check',{top:TOP,sub,f:x.f,on});
-    if(!r.ok){toast('체크 저장 실패: '+(r.err||''),'#c62828e0',3000);if(sub===SUB){if(on)CHK.delete(x.f);else CHK.add(x.f);drawStrip();info()}}
-    else{const s=SUBS.find(s=>s.name===sub);if(s){s.n_chk=r.checked.length;drawSide(true)}}}
+$('sortSel').onchange=e=>{SORT=e.target.value;localStorage.setItem('mr_sort',SORT);e.target.blur();sortSubs(true);drawSide(false)};
+async function toggleCheck(){if(!SUB)return;const sub=SUB,on=!CHK.has(sub);
+  if(on)CHK.add(sub);else CHK.delete(sub);drawSide(true);info();toast(on?'✔ 폴더 확인: '+sub:'폴더 확인 해제: '+sub,on?'#2e7d32e0':'#000c',1200);
+  chkBusy++;try{const r=await post('/api/check',{top:TOP,sub,on});
+    if(!r.ok){toast('체크 저장 실패: '+(r.err||''),'#c62828e0',3000);if(on)CHK.delete(sub);else CHK.add(sub);drawSide(true);info()}}
   catch(e){toast('체크 저장 실패 (서버 연결)','#c62828e0',3000)}finally{chkBusy--}}
 
 // ---------- strip / palette / info ----------
 function drawStrip(){const S=$('strip');S.textContent='';
-  IMGS.forEach((x,i)=>{const b=document.createElement('button');b.className=(i===IDX?'on':'')+(x.off==='0'?' ctr':'')+(CHK.has(x.f)?' chk':'');
+  IMGS.forEach((x,i)=>{const b=document.createElement('button');b.className=(i===IDX?'on':'')+(x.off==='0'?' ctr':'');
     const sub=x.f.includes('/'),dist=x.dist!==''&&x.dist!=null?(+x.dist>=0?'+':'')+(+x.dist).toFixed(1)+'m':'';
     const w=HERE.filter(h=>h.f===x.f).map(h=>h.who);
-    b.innerHTML=(CHK.has(x.f)?'<span class="k">✔</span>':'')+`<b>${x.n||i+1}</b> `+esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'')+(w.length?`<span class="w">👤${esc(w.join(','))}</span>`:'');
+    b.innerHTML=`<b>${i+1}</b> `+esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'')+(w.length?`<span class="w">👤${esc(w.join(','))}</span>`:'');
     b.title=x.f;b.onclick=()=>setImg(i);S.appendChild(b)});
   const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'nearest',inline:'nearest'})}
 function drawPal(){$('pal').innerHTML=CL.map((c,i)=>`<span data-i="${i}" class="${cls===i?'on':''}" style="border-color:${c.color};${cls===i?'background:'+c.color:''}">${i+1} ${esc(c.ko||c.id)}</span>`).join('')}
 $('pal').onclick=e=>{const s=e.target.closest('span[data-i]');if(s){cls=+s.dataset.i;drawPal();localStorage.setItem('mr_cls',cls)}};
 function info(){const x=cur();if(!x){$('info').textContent='';return}
   const by={};for(const b of x.boxes)by[b.by||'?']=(by[b.by||'?']||0)+1;
-  $('info').textContent=`${TOP} / ${SUB} / ${x.f}   ${V.W?V.W+'×'+V.H:''}   박스 ${x.boxes.length}`+(x.boxes.length?'  ('+Object.entries(by).map(([k,v])=>(k==='?'?'기존':k)+' '+v).join(', ')+')':'')+`   ·   사진 ${x.n||IDX+1}/${IMGS.length}  ·  ${CHK.has(x.f)?'✔ 확인함':'미확인 (V)'} (${CHK.size}/${IMGS.length})  ·  H 단축키`;
+  $('info').textContent=`${TOP} / ${SUB} / ${x.f}   ${V.W?V.W+'×'+V.H:''}   박스 ${x.boxes.length}`+(x.boxes.length?'  ('+Object.entries(by).map(([k,v])=>(k==='?'?'기존':k)+' '+v).join(', ')+')':'')+`   ·   사진 ${IDX+1}/${IMGS.length}  ·  폴더 ${CHK.has(SUB)?'✔ 확인함':'미확인 (V)'}  ·  H 단축키`;
   $('title').textContent=`${TOP} / ${SUB}  (${ME})`}
 
 // ---------- image view ----------
