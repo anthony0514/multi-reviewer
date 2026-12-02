@@ -1081,8 +1081,8 @@ function drawSide(keep){const S=$('side'),st=S.scrollTop;S.textContent='';
     d.onclick=()=>openSub(s.name);S.appendChild(d)}
   if(keep)S.scrollTop=st;else{const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'center'})}}
 async function openSub(name,f){SUB=name;FV=null;drawSide(true);const on=$('side').querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});
-  await syncFolder(true);let i=f?IMGS.findIndex(x=>x.f===f):-1;if(i<0)i=Math.max(0,IMGS.findIndex(x=>x.off==='0'));
-  setImg(i<0?0:i)}
+  await syncFolder(true);const i=f?IMGS.findIndex(x=>x.f===f):-1;  // a new folder always starts at the first image
+  setImg(i<0?0:i);if(i<0)$('strip').scrollLeft=0}
 function stepSub(d){const i=SUBS.findIndex(s=>s.name===SUB)+d;if(i>=0&&i<SUBS.length)openSub(SUBS[i].name)}
 
 // ---------- live sync ----------
