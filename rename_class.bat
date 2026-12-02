@@ -1,9 +1,10 @@
 @echo off
+rem Change one class into another in a folder:  .\rename_class.bat [folder] [from] [to]
+rem   e.g. .\rename_class.bat images\GT_main_c1 joint_crack other_crack
+rem        .\rename_class.bat images\GT_main_c1\090023_078_c1 6 7   (screen numbers work too)
+rem Shows the count first, changes only after you type Y.
+rem Keep this file ASCII only: cmd cuts lines with Korean text in the wrong place.
 chcp 65001 >nul
-rem 클래스 일괄 변경:  .\rename_class.bat [폴더] [바꿀 클래스] [새 클래스]
-rem   예) .\rename_class.bat images\GT_main_c1 joint_crack other_crack
-rem       .\rename_class.bat images\GT_main_c1\090023_078_c1 6 7      (화면 번호도 됨)
-rem   먼저 몇 개가 바뀌는지 보여주고, Y 를 입력해야 실제로 바꿉니다.
 setlocal
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
@@ -13,16 +14,16 @@ if not defined PY (py -3 -c "import sys" >nul 2>nul && set "PY=py -3")
 if not defined PY (python -c "import sys" >nul 2>nul && set "PY=python")
 if not defined PY (python3 -c "import sys" >nul 2>nul && set "PY=python3")
 if not defined PY (
-  echo  Python 3 를 찾지 못했습니다. 먼저 .\init.bat 을 실행하세요.
+  echo  Python 3 not found. Run .\init.bat first.
   pause
   exit /b 1
 )
 set "DIR=%~1"
 set "FROM=%~2"
 set "TO=%~3"
-if not defined DIR set /p "DIR=폴더 (예: images\GT_main_c1 또는 images\GT_main_c1\090023_078_c1): "
-if not defined FROM set /p "FROM=바꿀 클래스 (이름 또는 화면 번호, 예: joint_crack 또는 6): "
-if not defined TO set /p "TO=새 클래스 (이름 또는 화면 번호, 예: other_crack 또는 7): "
+if not defined DIR set /p "DIR=Folder (e.g. images\GT_main_c1): "
+if not defined FROM set /p "FROM=From class (name or screen number, e.g. joint_crack or 6): "
+if not defined TO set /p "TO=To class (name or screen number, e.g. other_crack or 7): "
 echo.
 %PY% src\rename_class.py "%DIR%" "%FROM%" "%TO%" --dry
 if errorlevel 1 (
@@ -31,9 +32,9 @@ if errorlevel 1 (
 )
 echo.
 set "OK="
-set /p "OK=위 내용대로 바꿀까요? (Y 입력 후 Enter): "
+set /p "OK=Change them? Type Y and Enter: "
 if /i not "%OK%"=="Y" (
-  echo  취소했습니다. 아무것도 바꾸지 않았습니다.
+  echo  Canceled. Nothing changed.
   pause
   exit /b 0
 )
