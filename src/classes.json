@@ -49,6 +49,11 @@
    "id": "patching",
    "ko": "패칭",
    "color": "#ffffff"
+  },
+  {
+   "id": "road_joint",
+   "ko": "도로 연결부",
+   "color": "#00e676"
   }
  ]
 }
