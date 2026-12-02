@@ -1016,7 +1016,7 @@ button{font:inherit;cursor:pointer}
 <tr><td>왼쪽 드래그</td><td>박스 그리기 (선택된 클래스, 박스 안에서도)</td></tr>
 <tr><td>박스 위에서 우클릭 드래그</td><td>박스 옮기기</td></tr>
 <tr><td>박스 모서리 왼쪽 드래그</td><td>박스 크기 바꾸기 (마우스를 올리면 모서리에 네모 표시)</td></tr>
-<tr><td>1 ~ 9, 0, ` (₩ = 10), - (= 11)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
+<tr><td>1 ~ 9, 0, ` (₩ = 10), - (= 11), 1 1 빠르게 = 11</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
 <tr><td>R, Delete</td><td>마우스 아래 박스 지우기</td></tr>
 <tr><td>휠 / 빈 곳 우클릭 드래그</td><td>확대·축소 / 화면 이동</td></tr>
 <tr><td>F</td><td>화면 맞춤</td></tr>
@@ -1321,7 +1321,8 @@ document.addEventListener('keydown',e=>{
   const tick=e.code==='Backquote'||k==='`'||k==='₩';  // ` (₩ on Korean keyboards) = class 10
   const minus=e.code==='Minus'||k==='-';                // - = class 11
   if((tick||minus||/^[0-9]$/.test(k))&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=tick?10:minus?11:+k;const now=Date.now();
-    if(i===0&&now-lastOne<700)i=10;lastOne=i===1?now:0;if(i===0)i=10;
+    if(i===0&&now-lastOne<700)i=10;else if(i===1&&now-lastOne<700)i=11;  // 1 then 0 fast = 10, 1 then 1 fast = 11
+    lastOne=i===1?now:0;if(i===0)i=10;
     const c=CL[i-1];if(!c)return;const hv=hoverBox(),x=cur();
     if(hv>=0&&x){if(x.boxes[hv].c!==c.id){const bs=x.boxes.map(b=>({...b}));bs[hv].c=c.id;bs[hv]._from=hv;commit(x,bs)}toast('박스 클래스 → '+(c.ko||c.id),c.color+'e0');return}
     cls=i-1;drawPal();localStorage.setItem('mr_cls',cls);toast(c.ko||c.id,c.color+'e0');return}
