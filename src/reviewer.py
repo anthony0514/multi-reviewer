@@ -1019,7 +1019,7 @@ button{font:inherit;cursor:pointer}
 <tr><td>1 ~ 9, 0 (1→0 빠르게 = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
 <tr><td>R, Delete</td><td>마우스 아래 박스 지우기</td></tr>
 <tr><td>휠 / 빈 곳 우클릭 드래그</td><td>확대·축소 / 화면 이동</td></tr>
-<tr><td>F, 더블클릭</td><td>화면 맞춤</td></tr>
+<tr><td>F</td><td>화면 맞춤</td></tr>
 <tr><td>A D, ← →</td><td>이전 / 다음 사진</td></tr>
 <tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
 <tr><td>Z, Backspace</td><td>내 편집 되돌리기 (100개까지, 다른 폴더 것도)</td></tr>
@@ -1175,7 +1175,7 @@ function setImg(i){if(!IMGS.length){IDX=0;V.img=null;$('msg').textContent='이 �
   im.onerror=()=>{if(V.f===key)$('msg').textContent='사진을 열 수 없습니다'};
   im.src='/img?'+qs({top:TOP,sub:SUB,f})}
 function prefetch(){const n=IMGS[IDX+1];if(n){const im=new Image();im.src='/img?'+qs({top:TOP,sub:SUB,f:n.f})}}
-function fit(){if(!V.img)return;const W=view.clientWidth,H=view.clientHeight;V.s=Math.min(W/V.W,H/V.H);V.ox=(W-V.W*V.s)/2;V.oy=(H-V.H*V.s)/2}
+function fit(){if(!V.img)return;const W=view.clientWidth,H=view.clientHeight;V.s=Math.min(W/V.W,H/V.H);V.ox=(W-V.W*V.s)/2;V.oy=(H-V.H*V.s)/2;V.fitted=true}
 function toPx(b){return{x:(b.cx-b.w/2)*V.W,y:(b.cy-b.h/2)*V.H,w:b.w*V.W,h:b.h*V.H}}
 function redraw(){const W=view.clientWidth,H=view.clientHeight;if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
   const c=cv.getContext('2d');c.fillStyle='#000';c.fillRect(0,0,W,H);if(!V.img)return;
@@ -1290,7 +1290,7 @@ window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
       move.x.boxes=move.before.map((b,j)=>j===move.i?{...b,cx,cy}:b);redraw()}return}
   if(drag){drag.b=toImg(e);redraw()}
   else if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.abs(dx)+Math.abs(dy)>3)pan.moved=true;
-    if(pan.moved){V.ox=pan.ox+dx;V.oy=pan.oy+dy;redraw()}}
+    if(pan.moved){V.ox=pan.ox+dx;V.oy=pan.oy+dy;V.fitted=false;redraw()}}
   else if(V.img&&e.target===cv){const ca=cornerAt();cv.style.cursor=ca?(ca.kx===ca.ky?'nwse-resize':'nesw-resize'):'crosshair';redraw()}});
 window.addEventListener('mouseup',e=>{mouse={x:e.clientX,y:e.clientY};  // act on where the click happened
   if(move){endMove(false);return}
@@ -1302,10 +1302,15 @@ window.addEventListener('mouseup',e=>{mouse={x:e.clientX,y:e.clientY};  // act o
 window.addEventListener('blur',()=>{if(move)endMove(true);if(drag||pan){drag=null;pan=null;redraw()}});
 cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.addEventListener('wheel',e=>{if(!V.img)return;e.preventDefault();const r=cv.getBoundingClientRect(),cx=e.clientX-r.left,cy=e.clientY-r.top;
-  const lo=Math.min(cv.width/V.W,cv.height/V.H)*0.5,ns=Math.max(lo,Math.min(8,V.s*(e.deltaY<0?1.25:0.8)));
-  V.ox=cx-(cx-V.ox)*ns/V.s;V.oy=cy-(cy-V.oy)*ns/V.s;V.s=ns;redraw()},{passive:false});
-cv.addEventListener('dblclick',()=>{fit();redraw()});
-window.addEventListener('resize',()=>{fit();redraw()});
+  // zoom by how far the wheel / touchpad moved. (Before: every event was a full 0.8x step, and a sideways
+  // scroll (deltaY 0) counted as zoom out - a touchpad sends dozens of events, so the view shrank all at once.)
+  const dy=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?400:1);if(!dy)return;
+  const f=Math.max(0.8,Math.min(1.25,Math.exp(-dy*0.002)));
+  const lo=Math.min(cv.width/V.W,cv.height/V.H)*0.5,ns=Math.max(lo,Math.min(8,V.s*f));
+  V.ox=cx-(cx-V.ox)*ns/V.s;V.oy=cy-(cy-V.oy)*ns/V.s;V.s=ns;V.fitted=false;redraw()},{passive:false});
+// (no double-click fit any more: two quick left clicks while drawing reset the zoom. F fits.)
+// window size changed: keep the zoom you set; only a view that was fitted is fitted again
+window.addEventListener('resize',()=>{if(V.fitted)fit();redraw()});
 
 // ---------- keys ----------
 document.addEventListener('keydown',e=>{
