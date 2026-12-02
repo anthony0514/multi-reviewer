@@ -61,7 +61,13 @@ def main():
     ap.add_argument('--dry', action='store_true', help='바꾸지 않고 몇 개인지만 보기')
     ap.add_argument('--who', default='일괄변경', help='편집 기록에 남길 이름 (기본: 일괄변경)')
     a = ap.parse_args()
-    src, dst = class_id(a.src), class_id(a.dst)
+    return run(a.folder, a.src, a.dst, a.dry, a.who)
+
+
+def run(folder, src, dst, dry=False, who='일괄변경'):
+    """Change class src into dst in every label under folder. Returns 0 = ok, 1 = some images failed."""
+    a = argparse.Namespace(folder=folder, dry=dry, who=who)
+    src, dst = class_id(src), class_id(dst)
     if src == dst:
         sys.exit('바꿀 클래스와 새 클래스가 같습니다')
     if not R.re.fullmatch(r'[\w.-]{1,60}', dst):
