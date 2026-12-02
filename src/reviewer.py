@@ -1016,7 +1016,7 @@ button{font:inherit;cursor:pointer}
 <tr><td>왼쪽 드래그</td><td>박스 그리기 (선택된 클래스, 박스 안에서도)</td></tr>
 <tr><td>박스 위에서 우클릭 드래그</td><td>박스 옮기기</td></tr>
 <tr><td>박스 모서리 왼쪽 드래그</td><td>박스 크기 바꾸기 (마우스를 올리면 모서리에 네모 표시)</td></tr>
-<tr><td>1 ~ 9, 0 (1→0 빠르게 = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
+<tr><td>1 ~ 9, 0, ` (₩ = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
 <tr><td>R, Delete</td><td>마우스 아래 박스 지우기</td></tr>
 <tr><td>휠 / 빈 곳 우클릭 드래그</td><td>확대·축소 / 화면 이동</td></tr>
 <tr><td>F</td><td>화면 맞춤</td></tr>
@@ -1318,7 +1318,8 @@ document.addEventListener('keydown',e=>{
   // letter shortcuts by key position, so they also work while the Korean input mode is on (z -> ㅋ)
   const k=e.code&&/^Key[A-Z]$/.test(e.code)&&!/^[a-zA-Z]$/.test(e.key)?e.code.slice(3).toLowerCase():e.key;
   if(k==='Escape'){show('help',false);show('logv',false);show('mev',false);closePeople();if(move)endMove(true);if(drag){drag=null;redraw()}return}
-  if(/^[0-9]$/.test(k)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=+k;const now=Date.now();
+  const tick=e.code==='Backquote'||k==='`'||k==='₩';  // ` (₩ on Korean keyboards) = class 10
+  if((tick||/^[0-9]$/.test(k))&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=tick?10:+k;const now=Date.now();
     if(i===0&&now-lastOne<700)i=10;lastOne=i===1?now:0;if(i===0)i=10;
     const c=CL[i-1];if(!c)return;const hv=hoverBox(),x=cur();
     if(hv>=0&&x){if(x.boxes[hv].c!==c.id){const bs=x.boxes.map(b=>({...b}));bs[hv].c=c.id;bs[hv]._from=hv;commit(x,bs)}toast('박스 클래스 → '+(c.ko||c.id),c.color+'e0');return}
