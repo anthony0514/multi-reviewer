@@ -6,6 +6,5 @@ __pycache__/
 *_백업_*
 .venv/
 
-images/*/
-logs/*
-!logs/.gitkeep
+# images/ and logs/ (label data) are NOT ignored, so they show up and can be edited in editors / file panes.
+# Do not commit them: this repository is public. Use `git add <file>` for code, never `git add -A` / `git add .`.
