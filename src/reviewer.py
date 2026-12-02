@@ -276,6 +276,28 @@ def append_log(top, sub, entry):
 
 # ---------------- folder views for the page ----------------
 ACTIVE = {}  # (top, sub) -> {who: last seen}
+WHERE = {}   # who -> (top, sub, image, last seen): which image each person is looking at
+SEEN_SEC = 20
+
+
+def people():
+    """Everyone seen in the last SEEN_SEC seconds and the image they are on (with its 1-based number)."""
+    now, res = time.time(), []
+    for who, (top, sub, f, t) in sorted(WHERE.items()):
+        if now - t >= SEEN_SEC:
+            continue
+        D = sub_dir(top, sub)
+        rels = list_images(D) if D else []
+        res.append({'who': who, 'top': top, 'sub': sub, 'f': f if f in rels else '',
+                    'idx': rels.index(f) + 1 if f in rels else 0, 'n': len(rels), 'ago': int(now - t)})
+    return res
+
+
+def here(top, sub, me):
+    """Other people in this folder and their image."""
+    now = time.time()
+    return [{'who': w, 'f': f} for w, (t0, s0, f, t) in sorted(WHERE.items())
+            if w != me and t0 == top and s0 == sub and now - t < SEEN_SEC]
 
 
 def active_names(match):
@@ -561,6 +583,83 @@ def _rate_ok(client, kind):
         return True
 
 
+OUR_SCRIPTS = ('reviewer.py', 'c1_review.py')
+
+
+def _run(cmd):
+    return subprocess.run(cmd, capture_output=True, timeout=15).stdout.decode('utf-8', 'replace')
+
+
+def port_owner(port):
+    """PID of the process listening on this TCP port, or None."""
+    try:
+        if os.name == 'nt':
+            for line in _run(['netstat', '-ano', '-p', 'TCP']).splitlines():
+                p = line.split()
+                if (len(p) >= 5 and p[1].rsplit(':', 1)[-1] == str(port)
+                        and (p[3].upper() == 'LISTENING' or p[2] in ('0.0.0.0:0', '[::]:0'))):
+                    return int(p[4])
+            return None
+        out = _run(['lsof', '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-t']).split()
+        return int(out[0]) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def proc_info(pid):
+    """(parent pid, command line) of a process; (0, '') when unknown."""
+    try:
+        if os.name == 'nt':
+            out = _run(['powershell', '-NoProfile', '-Command',
+                        f'$p = Get-CimInstance Win32_Process -Filter "ProcessId={int(pid)}"; '
+                        f'if ($p) {{ "$($p.ParentProcessId)`t$($p.CommandLine)" }}']).strip()
+            pp, _, cmd = out.partition('\t')
+        else:
+            pp, _, cmd = _run(['ps', '-o', 'ppid=,command=', '-p', str(int(pid))]).strip().partition(' ')
+        return int(pp.strip() or 0), cmd.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0, ''
+
+
+def kill_pid(pid):
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, timeout=15)
+        else:
+            os.kill(pid, 15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def free_port(port):
+    """Port taken? If it is an old multi-reviewer (or c1_review) server, stop it - and its supervisor, so that one
+    does not start it again - and wait until the port is free. Anything else is left alone. True = port is free."""
+    pid = port_owner(port)
+    if not pid:
+        return True
+    if pid == os.getpid():
+        return False
+    ppid, cmd = proc_info(pid)
+    if not any(x in cmd for x in OUR_SCRIPTS):
+        print(f'포트 {port} 를 다른 프로그램(PID {pid})이 쓰고 있어서 끄지 않았습니다: {cmd[:160] or "?"}', flush=True)
+        return False
+    targets = [pid]
+    if ppid and ppid not in (os.getpid(), os.getppid()):
+        _, pcmd = proc_info(ppid)
+        if any(x in pcmd for x in OUR_SCRIPTS):
+            targets.insert(0, ppid)
+    print(time.strftime('%H:%M:%S'), f'포트 {port} 를 이전 서버가 쓰고 있어서 끕니다 (PID {", ".join(map(str, targets))})',
+          flush=True)
+    for t in targets:
+        kill_pid(t)
+    for _ in range(30):
+        time.sleep(0.5)
+        if not port_owner(port):
+            time.sleep(0.5)
+            return True
+    return False
+
+
 class Server(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on simultaneous connections."""
     daemon_threads = True
@@ -726,6 +825,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {'ok': True, 'classes': load_classes(), 'tops': [
                 {'name': t, 'n_sub': len(list_subs(t)), 'who': active_names(lambda k, t=t: k[0] == t)}
                 for t in list_tops()]})
+        if path == '/api/people':
+            return self._send(200, {'ok': True, 'me': who, 'people': people()})
         top, sub = arg('top'), arg('sub')
         if path == '/api/subs':
             if top not in list_tops():
@@ -740,9 +841,11 @@ class H(BaseHTTPRequestHandler):
             return self._send(404, {'err': 'no such folder'})
         if path == '/api/folder':
             ACTIVE.setdefault((top, sub), {})[who] = time.time()
+            WHERE[who] = (top, sub, arg('f'), time.time())
+            extra = {'build': build_tag(), 'here': here(top, sub, who)}
             if arg('v') and arg('v') == folder_signature(top, sub):
-                return self._send(200, {'ok': True, 'same': True, 'build': build_tag()})
-            return self._send(200, dict(folder_view(top, sub), build=build_tag()))
+                return self._send(200, dict(ok=True, same=True, **extra))
+            return self._send(200, dict(folder_view(top, sub), **extra))
         if path == '/api/log':
             _, ents = read_log(top, sub)
             return self._send(200, {'ok': True, 'log': [{k: e.get(k) for k in ('t', 'who', 'img', 'action', 'added', 'removed')}
@@ -837,12 +940,17 @@ button{font:inherit;cursor:pointer}
 .card .pick:hover{background:#0277bd}.card .pick small{color:#b0bec5}
 #help .card{width:560px;font-size:14px}#help td{padding:2px 10px 2px 0;vertical-align:top}#help td:first-child{color:#ffd54f;white-space:nowrap}
 #logv .card{width:700px;font:12px/1.5 Consolas,monospace}
+#strip button .w{color:#ffd54f;margin-left:4px;font-size:11px}
+#pp .card{width:620px}.pr{display:flex;align-items:center;gap:10px;padding:7px 4px;border-bottom:1px solid #37474f}
+.pr .nm{font-weight:700;min-width:80px}.pr .loc{flex:1;color:#b0bec5;font-size:13px;word-break:break-all}.pr .me{color:#81c784;font-size:12px}
+.card .btn{padding:4px 12px;border-radius:4px;border:1px solid #455a64;background:#37474f;color:#fff}.card .btn:hover{background:#0277bd}
+.card .btn.red{background:#c62828;border-color:#c62828}
 </style></head><body>
 <div id="top"><span class="t" id="title">multi-reviewer</span><span class="sp"></span>
   <button class="tb" id="b_top" title="다른 상위 폴더">📁 폴더</button>
   <button class="tb" id="b_log" title="이 폴더 편집 기록">🧾 기록</button>
-  <button class="tb" id="b_people" title="지금 접속 중">👥</button>
-  <button class="tb" id="b_me" title="이름 바꾸기 (다시 로그인)">👤</button>
+  <button class="tb" id="b_people" title="지금 접속한 사람과 보고 있는 사진">👥</button>
+  <button class="tb" id="b_me" title="내 정보 / 로그아웃">👤</button>
   <button class="tb" id="b_help" title="단축키 (H)">❓</button></div>
 <div id="side"></div>
 <div id="mainA"><div id="strip"></div><div id="pal"></div>
@@ -869,6 +977,11 @@ button{font:inherit;cursor:pointer}
 <tr><td>H</td><td>이 도움말</td></tr></table>
 <p style="color:#90a4ae">고치면 바로 저장됩니다 (사진 옆 YOLO txt). 누구나 모든 박스를 고칠 수 있고, 누가 고쳤는지는 logs 에 남습니다.
 박스 옆 이름 = 그 박스를 그린 사람. 다른 사람이 고친 내용은 3초 안에 보입니다.</p></div></div>
+<div class="ov" id="mev"><div class="card"><b>내 정보</b>
+  <div style="margin-top:10px">이름: <b id="me_n"></b></div><div id="me_loc" style="color:#b0bec5;font-size:13px;margin-top:4px"></div>
+  <div style="text-align:right;margin-top:16px"><button class="btn" id="me_x">닫기</button> <button class="btn red" id="me_out">로그아웃</button></div></div></div>
+<div class="ov" id="pp"><div class="card"><b>지금 접속한 사람</b> <small style="color:#90a4ae">보고 있는 사진 (20초 안에 활동)</small>
+  <div id="pp_l" style="margin-top:8px"></div></div></div>
 <div class="ov" id="logv"><div class="card"><b>편집 기록</b> <small id="lg_t" style="color:#90a4ae"></small><div id="lg" style="margin-top:8px;white-space:pre-wrap"></div></div></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -903,7 +1016,7 @@ function pickTop(){return new Promise(async res=>{show('tops',true);$('t_me').te
     b.onclick=()=>{show('tops',false);sessionStorage.setItem('mr_top',t.name);res(t.name)};L.appendChild(b)}})}
 
 // ---------- state ----------
-let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,lastOne=0;
+let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,lastOne=0,HERE=[];
 let HIST={u:[],r:[]};const HMAX=100;  // my own edits: undo / redo, 100 each, kept in this browser per name + folder
 const V={img:null,s:1,ox:0,oy:0,W:0,H:0,f:''};
 const cv=$('cv'),view=$('view');
@@ -931,9 +1044,10 @@ function checkBuild(b){if(!b)return;if(!BUILD0){BUILD0=b;return}
   if(b===BUILD0||reloadT)return;toast('새 버전으로 업데이트되었습니다. 잠시 뒤 새로고침합니다...','#1565c0e0',600000);
   reloadT=setInterval(()=>{if(Object.keys(pending).length||drag||move||pan)return;clearInterval(reloadT);savePos();location.reload()},500)}
 async function syncFolder(full){if(!SUB||syncing&&!full)return;syncing=true;
-  try{const r=await getj('/api/folder?'+qs({top:TOP,sub:SUB,v:full||!FV?'':FV.v}));
+  try{const r=await getj('/api/folder?'+qs({top:TOP,sub:SUB,v:full||!FV?'':FV.v,f:cur()?cur().f:''}));
     if(offline>=2)toast('서버에 다시 연결되었습니다','#2e7d32e0',1500);offline=0;
     checkBuild(r.build);
+    if(r.here&&JSON.stringify(r.here)!==JSON.stringify(HERE)){HERE=r.here;if(r.same)drawStrip()}
     if(!r.ok||r.same)return;
     if(r.top!==TOP||r.sub!==SUB)return;
     const old={};for(const x of IMGS)old[x.f]=x;
@@ -948,7 +1062,8 @@ setInterval(()=>{if(!document.hidden&&TOP)loadSubs(true)},10000);
 function drawStrip(){const S=$('strip');S.textContent='';
   IMGS.forEach((x,i)=>{const b=document.createElement('button');b.className=(i===IDX?'on':'')+(x.off==='0'?' ctr':'');
     const sub=x.f.includes('/'),dist=x.dist!==''&&x.dist!=null?(+x.dist>=0?'+':'')+(+x.dist).toFixed(1)+'m':'';
-    b.innerHTML=`<b>${i+1}</b> `+esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'');
+    const w=HERE.filter(h=>h.f===x.f).map(h=>h.who);
+    b.innerHTML=`<b>${i+1}</b> `+esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'')+(w.length?`<span class="w">👤${esc(w.join(','))}</span>`:'');
     b.title=x.f;b.onclick=()=>setImg(i);S.appendChild(b)});
   const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'nearest',inline:'nearest'})}
 function drawPal(){$('pal').innerHTML=CL.map((c,i)=>`<span data-i="${i}" class="${cls===i?'on':''}" style="border-color:${c.color};${cls===i?'background:'+c.color:''}">${i+1} ${esc(c.ko||c.id)}</span>`).join('')}
@@ -1087,7 +1202,7 @@ document.addEventListener('keydown',e=>{
   if(e.target.tagName==='INPUT'||$('login').style.display==='flex'||$('tops').style.display==='flex')return;
   // letter shortcuts by key position, so they also work while the Korean input mode is on (z -> ㅋ)
   const k=e.code&&/^Key[A-Z]$/.test(e.code)&&!/^[a-zA-Z]$/.test(e.key)?e.code.slice(3).toLowerCase():e.key;
-  if(k==='Escape'){show('help',false);show('logv',false);if(move)endMove(true);if(drag){drag=null;redraw()}return}
+  if(k==='Escape'){show('help',false);show('logv',false);show('mev',false);closePeople();if(move)endMove(true);if(drag){drag=null;redraw()}return}
   if(/^[0-9]$/.test(k)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){let i=+k;const now=Date.now();
     if(i===0&&now-lastOne<700)i=10;lastOne=i===1?now:0;if(i===0)i=10;
     const c=CL[i-1];if(!c)return;const hv=hoverBox(),x=cur();
@@ -1108,9 +1223,28 @@ for(const id of ['help','logv'])$(id).onclick=e=>{if(e.target.id===id)show(id,fa
 // ---------- toolbar ----------
 $('b_help').onclick=e=>{e.currentTarget.blur();show('help',true)};
 $('b_top').onclick=e=>{e.currentTarget.blur();sessionStorage.removeItem('mr_top');location.reload()};
-$('b_me').onclick=async e=>{e.currentTarget.blur();await post('/api/logout');localStorage.removeItem('mr_who');location.reload()};
-$('b_people').onclick=async e=>{e.currentTarget.blur();const r=await getj('/api/tops');const t=(r.tops||[]).find(t=>t.name===TOP);
-  alert('나: '+ME+'\n지금 이 폴더('+TOP+')에서 작업 중: '+((t&&t.who.join(', '))||'-'))};
+const where=()=>TOP+(SUB?' / '+SUB:'')+(cur()?'  ·  사진 '+(IDX+1)+'/'+IMGS.length+' ('+cur().f+')':'');
+$('b_me').onclick=e=>{e.currentTarget.blur();$('me_n').textContent=ME;$('me_loc').textContent='보는 곳: '+where();show('mev',true)};
+$('me_x').onclick=()=>show('mev',false);
+$('me_out').onclick=async()=>{await post('/api/logout');localStorage.removeItem('mr_who');location.reload()};
+// who is looking at which image + jump there
+let ppT=null;
+async function drawPeople(){const r=await getj('/api/people');if(!r.ok)return;const L=$('pp_l');L.textContent='';
+  if(!r.people.length)L.textContent='아무도 없습니다';
+  for(const p of r.people){const d=document.createElement('div');d.className='pr';
+    const loc=p.top+' / '+p.sub+(p.idx?'  ·  사진 '+p.idx+'/'+p.n+' ('+p.f+')':'');
+    d.innerHTML=`<span class="nm">${esc(p.who)}</span><span class="loc">${esc(loc)}</span>`;
+    if(p.who===ME){const m=document.createElement('span');m.className='me';m.textContent='나';d.appendChild(m)}
+    else{const b=document.createElement('button');b.className='btn';b.textContent='이동';b.onclick=()=>goTo(p);d.appendChild(b)}
+    L.appendChild(d)}}
+async function goTo(p){closePeople();
+  if(p.top!==TOP){savePos();sessionStorage.setItem('mr_top',p.top);localStorage.setItem('mr_pos_'+p.top,JSON.stringify({sub:p.sub,f:p.f}));location.reload();return}
+  if(p.sub!==SUB){if(!SUBS.some(s=>s.name===p.sub))await loadSubs(true);await openSub(p.sub,p.f);return}
+  const i=IMGS.findIndex(x=>x.f===p.f);if(i>=0)setImg(i)}
+function closePeople(){show('pp',false);clearInterval(ppT);ppT=null}
+$('b_people').onclick=e=>{e.currentTarget.blur();show('pp',true);drawPeople();clearInterval(ppT);ppT=setInterval(drawPeople,2000)};
+$('pp').onclick=e=>{if(e.target.id==='pp')closePeople()};
+$('mev').onclick=e=>{if(e.target.id==='mev')show('mev',false)};
 $('b_log').onclick=async e=>{e.currentTarget.blur();if(!SUB)return;const r=await getj('/api/log?'+qs({top:TOP,sub:SUB}));
   $('lg_t').textContent=SUB+' (최근 '+r.log.length+'개)';
   const A={add:'추가',delete:'삭제',edit:'수정'};
@@ -1163,7 +1297,12 @@ def main():
     LOGS.mkdir(exist_ok=True)
     _load_sessions()
     try:
-        srv = Server((a.host, a.port), H)
+        try:
+            srv = Server((a.host, a.port), H)
+        except OSError:
+            if not free_port(a.port):
+                raise
+            srv = Server((a.host, a.port), H)
     except OSError as e:
         print(f'포트 {a.port} 를 열 수 없습니다: {e}\n'
               f'이미 다른 서버(다른 창, 백그라운드, 다른 폴더의 multi-reviewer)가 이 포트를 쓰고 있을 수 있습니다. 그 서버를 끄고 다시 실행하세요.',
