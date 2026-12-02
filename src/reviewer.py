@@ -1023,7 +1023,8 @@ button{font:inherit;cursor:pointer}
 <tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
 <tr><td>Z, Backspace</td><td>내 편집 되돌리기 (100개까지, 다른 폴더 것도)</td></tr>
 <tr><td>Y</td><td>되돌린 것 다시 하기 (100개까지)</td></tr>
-<tr><td>V</td><td>지금 폴더 "확인함" 체크 / 해제 (사람마다 따로)</td></tr>
+<tr><td>Space</td><td>지금 폴더 "확인함" 체크 / 해제 (사람마다 따로)</td></tr>
+<tr><td>C / V</td><td>이 사진 박스 전체 복사 / 지금 사진에 전체 붙여넣기 (내 클립보드, 같은 박스는 건너뜀, Z 로 되돌리기)</td></tr>
 <tr><td>정렬 (폴더 목록 위)</td><td>폴더 이름순 / 박스 많은순 / 미확인 먼저. W S 도 이 순서로 움직임</td></tr>
 <tr><td>H</td><td>이 도움말</td></tr></table>
 <p style="color:#90a4ae">고치면 바로 저장됩니다 (사진 옆 YOLO txt). 누구나 모든 박스를 고칠 수 있고, 누가 고쳤는지는 logs 에 남습니다.
@@ -1068,7 +1069,7 @@ function pickTop(){return new Promise(async res=>{show('tops',true);$('t_me').te
 
 // ---------- state ----------
 let TOP='',SUBS=[],SUB='',FV=null,IMGS=[],IDX=0,cls=0,lastOne=0,HERE=[];
-let CHK=new Set(),SORT=localStorage.getItem('mr_sort')||'name',ORDER=[];  // my checked folders (V), folder list order
+let CHK=new Set(),SORT=localStorage.getItem('mr_sort')||'name',ORDER=[];  // my checked folders (Space), folder list order
 let HIST={u:[],r:[]};const HMAX=100;  // my own edits: undo / redo, 100 each, kept in this browser per name + folder
 const V={img:null,s:1,ox:0,oy:0,W:0,H:0,f:''};
 const cv=$('cv'),view=$('view');
@@ -1119,7 +1120,7 @@ async function syncFolder(full){if(!SUB||syncing&&!full)return;syncing=true;
 setInterval(()=>{if(!document.hidden)syncFolder(false)},3000);
 setInterval(()=>{if(!document.hidden&&TOP)loadSubs(true)},10000);
 
-// ---------- my checks (V, per folder) / folder sort ----------
+// ---------- my checks (Space, per folder) / folder sort ----------
 let chkBusy=0;
 $('sortSel').value=SORT;
 $('sortSel').onchange=e=>{SORT=e.target.value;localStorage.setItem('mr_sort',SORT);e.target.blur();sortSubs(true);drawSide(false)};
@@ -1128,6 +1129,25 @@ async function toggleCheck(){if(!SUB)return;const sub=SUB,on=!CHK.has(sub);
   chkBusy++;try{const r=await post('/api/check',{top:TOP,sub,on});
     if(!r.ok){toast('체크 저장 실패: '+(r.err||''),'#c62828e0',3000);if(on)CHK.delete(sub);else CHK.add(sub);drawSide(true);info()}}
   catch(e){toast('체크 저장 실패 (서버 연결)','#c62828e0',3000)}finally{chkBusy--}}
+
+// ---------- copy / paste all boxes (C / V) ----------
+// Each person has their own clipboard: kept in this browser under the login name, so another person logging in
+// on the same PC does not see or paste it. Coordinates are 0~1, so it works between images of any size.
+const clipKey=()=>'mr_clip|'+ME;
+function getClip(){try{const c=JSON.parse(localStorage.getItem(clipKey())||'null');return c&&Array.isArray(c.boxes)?c:null}catch(e){return null}}
+function copyBoxes(){const x=cur();if(!x)return;
+  if(!x.boxes.length)return toast('이 사진에는 복사할 박스가 없습니다');
+  const c={boxes:x.boxes.map(b=>({c:b.c,cx:b.cx,cy:b.cy,w:b.w,h:b.h})),from:TOP+' / '+SUB+' / '+x.f};
+  try{localStorage.setItem(clipKey(),JSON.stringify(c))}catch(e){return toast('복사하지 못했습니다','#c62828e0',2000)}
+  toast('박스 '+c.boxes.length+'개 복사 (V 로 붙여넣기)','#1565c0e0',1500);info()}
+function pasteBoxes(){const x=cur(),c=getClip();if(!x)return;
+  if(!c||!c.boxes.length)return toast('복사한 박스가 없습니다. 먼저 C 로 복사하세요');
+  const k=b=>[b.c,b.cx,b.cy,b.w,b.h].map(v=>typeof v==='number'?v.toFixed(4):v).join('|'),have=new Set(x.boxes.map(k));
+  const add=c.boxes.filter(b=>!have.has(k(b))).map(b=>({c:b.c,cx:b.cx,cy:b.cy,w:b.w,h:b.h,by:ME}));
+  if(!add.length)return toast('이미 같은 박스가 모두 있습니다');
+  if(x.boxes.length+add.length>500)return toast('박스가 너무 많아집니다 (최대 500)','#c62828e0',2000);
+  commit(x,[...x.boxes,...add]);
+  toast('박스 '+add.length+'개 붙여넣기'+(add.length<c.boxes.length?' (같은 박스 '+(c.boxes.length-add.length)+'개 건너뜀)':'')+'  ·  Z 로 되돌리기','#2e7d32e0',1800)}
 
 // ---------- strip / palette / info ----------
 function drawStrip(){const S=$('strip');S.textContent='';
@@ -1141,7 +1161,7 @@ function drawPal(){$('pal').innerHTML=CL.map((c,i)=>`<span data-i="${i}" class="
 $('pal').onclick=e=>{const s=e.target.closest('span[data-i]');if(s){cls=+s.dataset.i;drawPal();localStorage.setItem('mr_cls',cls)}};
 function info(){const x=cur();if(!x){$('info').textContent='';return}
   const by={};for(const b of x.boxes)by[b.by||'?']=(by[b.by||'?']||0)+1;
-  $('info').textContent=`${TOP} / ${SUB} / ${x.f}   ${V.W?V.W+'×'+V.H:''}   박스 ${x.boxes.length}`+(x.boxes.length?'  ('+Object.entries(by).map(([k,v])=>(k==='?'?'기존':k)+' '+v).join(', ')+')':'')+`   ·   사진 ${IDX+1}/${IMGS.length}  ·  폴더 ${CHK.has(SUB)?'✔ 확인함':'미확인 (V)'}  ·  H 단축키`;
+  $('info').textContent=`${TOP} / ${SUB} / ${x.f}   ${V.W?V.W+'×'+V.H:''}   박스 ${x.boxes.length}`+(x.boxes.length?'  ('+Object.entries(by).map(([k,v])=>(k==='?'?'기존':k)+' '+v).join(', ')+')':'')+`   ·   사진 ${IDX+1}/${IMGS.length}  ·  폴더 ${CHK.has(SUB)?'✔ 확인함':'미확인 (Space)'}`+((c=>c&&c.boxes.length?`  ·  📋 ${c.boxes.length}개 (V)`:'')(getClip()))+'  ·  H 단축키';
   $('title').textContent=`${TOP} / ${SUB}  (${ME})`}
 
 // ---------- image view ----------
@@ -1289,7 +1309,9 @@ document.addEventListener('keydown',e=>{
   else if(k==='ArrowUp'||k==='w'||k==='W'){e.preventDefault();stepSub(-1)}
   else if(k==='f'||k==='F'){fit();redraw()}
   else if(k==='r'||k==='R'||k==='Delete'){delHover()}
-  else if(k==='v'||k==='V'){toggleCheck()}
+  else if(k===' '||e.code==='Space'){e.preventDefault();if(!e.repeat)toggleCheck()}
+  else if(k==='c'||k==='C'){if(!e.repeat)copyBoxes()}
+  else if(k==='v'||k==='V'){if(!e.repeat)pasteBoxes()}
   else if(k==='h'||k==='H'){show('help',$('help').style.display!=='flex')}});
 for(const id of ['help','logv'])$(id).onclick=e=>{if(e.target.id===id)show(id,false)};
 
