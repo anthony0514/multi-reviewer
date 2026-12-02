@@ -1,7 +1,7 @@
 """multi-reviewer: several people edit YOLO labels of the same image folders through a browser.
 
 Folders (always next to this repository, created when missing):
-    images/<top>/<sub>/<image>.jpg          images to label (sub folders such as subcam/ are included)
+    images/<top>/<sub>/<image>.jpg          images to label (main images only; subcam/ and .files are skipped)
     images/<top>/<sub>/<image>.txt          YOLO label of that image - everyone's boxes in ONE file
     images/<top>/<sub>/classes.txt          class order of the YOLO indexes in that folder
     images/<top>/<sub>/frames.csv           (optional) offsets written by the old extraction tool
@@ -115,26 +115,14 @@ def sub_dir(top, sub):
 
 
 def list_images(D):
-    """Image files of one frame folder: its own images first, then those in sub folders (subcam/ ...).
-    Returns relative paths with '/'."""
-    res = []
+    """Main image files of one frame folder (no sub folders such as subcam/, no names starting with '.').
+    Returns file names."""
     try:
         ents = sorted(os.scandir(D), key=lambda e: e.name)
     except OSError:
-        return res
-    subs = []
-    for e in ents:
-        if e.is_file() and e.name.lower().endswith(IMG_EXT):
-            res.append(nfc(e.name))
-        elif e.is_dir() and not e.name.startswith(('.', '_')) and e.name.lower() not in SKIP_DIRS:
-            subs.append(e)
-    for e in subs:
-        try:
-            res += [nfc(f'{e.name}/{x.name}') for x in sorted(os.scandir(e.path), key=lambda x: x.name)
-                    if x.is_file() and x.name.lower().endswith(IMG_EXT)]
-        except OSError:
-            pass
-    return res
+        return []
+    return [nfc(e.name) for e in ents
+            if e.is_file() and not e.name.startswith('.') and e.name.lower().endswith(IMG_EXT)]
 
 
 def image_path(top, sub, rel):
@@ -951,7 +939,7 @@ setInterval(()=>{if(!document.hidden&&TOP)loadSubs(true)},10000);
 function drawStrip(){const S=$('strip');S.textContent='';
   IMGS.forEach((x,i)=>{const b=document.createElement('button');b.className=(i===IDX?'on':'')+(x.off==='0'?' ctr':'');
     const sub=x.f.includes('/'),dist=x.dist!==''&&x.dist!=null?(+x.dist>=0?'+':'')+(+x.dist).toFixed(1)+'m':'';
-    b.innerHTML=esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'');
+    b.innerHTML=`<b>${i+1}</b> `+esc(sub?x.f.split('/')[0]:'main')+(dist?' '+esc(dist):'')+(x.boxes.length?`<span class="c">${x.boxes.length}</span>`:'');
     b.title=x.f;b.onclick=()=>setImg(i);S.appendChild(b)});
   const on=S.querySelector('.on');if(on)on.scrollIntoView({block:'nearest',inline:'nearest'})}
 function drawPal(){$('pal').innerHTML=CL.map((c,i)=>`<span data-i="${i}" class="${cls===i?'on':''}" style="border-color:${c.color};${cls===i?'background:'+c.color:''}">${i+1} ${esc(c.ko||c.id)}</span>`).join('')}
