@@ -11,7 +11,7 @@ Run:  python src/reviewer.py [--port 8765] [--host 0.0.0.0]
 Everyone logs in with a name + the password in ~/.c1_review/password.txt (or C1_REVIEW_KEY / --key).
 Python standard library only.
 """
-import argparse, csv, hashlib, hmac, json, os, re, secrets, subprocess, sys, threading, time, unicodedata
+import argparse, csv, hashlib, hmac, json, os, re, secrets, socket, subprocess, sys, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -339,7 +339,8 @@ def sub_summary(top, sub):
 def save_label(top, sub, rel, boxes, base, who):
     img = image_path(top, sub, rel)
     if img is None:
-        return {'ok': False, 'err': '그런 이미지가 없습니다'}
+        log(f'저장 거부 ({who}): 목록에 없는 사진 {top}/{sub}/{rel}  (images: {IMAGES})')
+        return {'ok': False, 'missing': True, 'err': f'이 서버에 그 사진이 없습니다: {sub}/{rel}. 폴더를 다시 불러옵니다'}
     if not isinstance(boxes, list) or len(boxes) > MAX_BOXES:
         return {'ok': False, 'err': '박스 목록이 잘못되었습니다'}
     clean = []
@@ -564,6 +565,14 @@ class Server(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on simultaneous connections."""
     daemon_threads = True
     request_queue_size = 64
+    # On Windows SO_REUSEADDR lets a SECOND server bind the same port and requests get split between the two
+    # (one may have other files -> "no such image"). Bind exclusively there so a second start fails clearly.
+    allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        if os.name == 'nt' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, *a, **k):
         self._slots = threading.BoundedSemaphore(MAX_CONN)
@@ -1011,7 +1020,7 @@ function commit(x,boxes,o={}){
     if(!r)r={ok:false,err:'서버에 연결할 수 없습니다'};
     if(r.ok){x.ver=r.ver;x.boxes=r.boxes}
     else if(r.conflict){x.ver=r.ver;x.boxes=r.boxes;toast(r.err,'#ff8f00e0',3000)}
-    else toast('저장 실패: '+(r.err||''),'#c62828e0',3000);
+    else{toast('저장 실패: '+(r.err||''),'#c62828e0',4000);if(r.missing&&sub===SUB)syncFolder(true)}
     if(sub===SUB){redraw();drawStrip();info()}
   }).finally(()=>{pending[f]--;if(!pending[f])delete pending[f]})}
 // apply an edit backwards (undo: take out what it added, put back what it removed) or forwards (redo).
@@ -1153,7 +1162,13 @@ def main():
     IMAGES.mkdir(exist_ok=True)
     LOGS.mkdir(exist_ok=True)
     _load_sessions()
-    srv = Server((a.host, a.port), H)
+    try:
+        srv = Server((a.host, a.port), H)
+    except OSError as e:
+        print(f'포트 {a.port} 를 열 수 없습니다: {e}\n'
+              f'이미 다른 서버(다른 창, 백그라운드, 다른 폴더의 multi-reviewer)가 이 포트를 쓰고 있을 수 있습니다. 그 서버를 끄고 다시 실행하세요.',
+              flush=True)
+        raise SystemExit(1)
     tops = list_tops()
     print(f'images: {IMAGES}  (폴더 {len(tops)}개: {", ".join(tops[:8])}{" ..." if len(tops) > 8 else ""})')
     print(f'logs:   {LOGS}')
