@@ -964,11 +964,11 @@ button{font:inherit;cursor:pointer}
   <div style="text-align:right;margin-top:6px"><button id="l_ok">접속</button></div></div></div>
 <div class="ov" id="tops"><div class="card"><b>작업할 폴더</b> <small id="t_me" style="color:#90a4ae"></small><div id="t_list" style="margin-top:8px"></div></div></div>
 <div class="ov" id="help"><div class="card"><b>단축키</b><table style="margin-top:8px">
-<tr><td>왼쪽 드래그 (빈 곳)</td><td>박스 그리기 (선택된 클래스)</td></tr>
-<tr><td>박스 안에서 드래그</td><td>박스 옮기기 (Shift+드래그 = 박스 안에서도 새로 그리기)</td></tr>
+<tr><td>왼쪽 드래그</td><td>박스 그리기 (선택된 클래스, 박스 안에서도)</td></tr>
+<tr><td>박스 위에서 우클릭 드래그</td><td>박스 옮기기</td></tr>
 <tr><td>1 ~ 9, 0 (1→0 빠르게 = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
 <tr><td>R, Delete</td><td>마우스 아래 박스 지우기</td></tr>
-<tr><td>휠 / 우클릭 드래그</td><td>확대·축소 / 이동</td></tr>
+<tr><td>휠 / 빈 곳 우클릭 드래그</td><td>확대·축소 / 화면 이동</td></tr>
 <tr><td>F, 더블클릭</td><td>화면 맞춤</td></tr>
 <tr><td>A D, ← →</td><td>이전 / 다음 사진</td></tr>
 <tr><td>W S, ↑ ↓</td><td>이전 / 다음 폴더</td></tr>
@@ -1165,15 +1165,16 @@ function endMove(cancel){const m=move;move=null;pending[m.x.f]--;if(!pending[m.x
   if(cancel||!m.moved){m.x.boxes=m.before;redraw();return}
   const boxes=m.x.boxes.map((b,j)=>j===m.i?{...b,_from:m.i}:b);commit(m.x,boxes,{before:m.before})}
 cv.addEventListener('mousedown',e=>{mouse={x:e.clientX,y:e.clientY};if(!V.img)return;e.preventDefault();
-  if(e.button===0){const p=toImg(e),i=e.shiftKey?-1:hoverBox(),x=cur();
-    if(i>=0&&x){move={x,i,a:p,before:x.boxes.map(b=>({...b})),moved:false};pending[x.f]=(pending[x.f]||0)+1}
-    else drag={a:p,b:p}}
+  // left = always draw a new box; right on a box = move that box; right on empty space (or middle) = pan
+  const i=e.button===2?hoverBox():-1,x=cur();
+  if(e.button===0)drag={a:toImg(e),b:toImg(e)};
+  else if(i>=0&&x){move={x,i,a:toImg(e),before:x.boxes.map(b=>({...b})),moved:false,btn:e.button};pending[x.f]=(pending[x.f]||0)+1}
   else pan={x:e.clientX,y:e.clientY,ox:V.ox,oy:V.oy,moved:false,btn:e.button}});
 const BIT=[1,4,2];
 window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
   if(pan&&!(e.buttons&(BIT[pan.btn]||0))){pan=null;return}   // button released outside the window
   if(drag&&!(e.buttons&1)){drag=null;redraw();return}
-  if(move&&!(e.buttons&1)){endMove(true);return}
+  if(move&&!(e.buttons&(BIT[move.btn]||0))){endMove(true);return}
   if(move){const p=toImg(e),o=move.before[move.i],dx=(p.x-move.a.x)/V.W,dy=(p.y-move.a.y)/V.H;
     if(Math.abs(dx*V.W*V.s)+Math.abs(dy*V.H*V.s)>3)move.moved=true;
     if(move.moved){const cx=Math.min(1-o.w/2,Math.max(o.w/2,o.cx+dx)),cy=Math.min(1-o.h/2,Math.max(o.h/2,o.cy+dy));
@@ -1181,7 +1182,7 @@ window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
   if(drag){drag.b=toImg(e);redraw()}
   else if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.abs(dx)+Math.abs(dy)>3)pan.moved=true;
     if(pan.moved){V.ox=pan.ox+dx;V.oy=pan.oy+dy;redraw()}}
-  else if(V.img&&e.target===cv){cv.style.cursor=!e.shiftKey&&hoverBox()>=0?'move':'crosshair';redraw()}});
+  else if(V.img&&e.target===cv){cv.style.cursor='crosshair';redraw()}});
 window.addEventListener('mouseup',e=>{mouse={x:e.clientX,y:e.clientY};  // act on where the click happened
   if(move){endMove(false);return}
   if(drag){const b=norm(drag);drag=null;const x=cur();
