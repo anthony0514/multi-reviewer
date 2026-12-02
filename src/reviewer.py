@@ -1015,6 +1015,7 @@ button{font:inherit;cursor:pointer}
 <div class="ov" id="help"><div class="card"><b>단축키</b><table style="margin-top:8px">
 <tr><td>왼쪽 드래그</td><td>박스 그리기 (선택된 클래스, 박스 안에서도)</td></tr>
 <tr><td>박스 위에서 우클릭 드래그</td><td>박스 옮기기</td></tr>
+<tr><td>박스 모서리 왼쪽 드래그</td><td>박스 크기 바꾸기 (마우스를 올리면 모서리에 네모 표시)</td></tr>
 <tr><td>1 ~ 9, 0 (1→0 빠르게 = 10)</td><td>클래스 고르기. 박스 위에 마우스를 두고 누르면 그 박스 클래스를 바꿈</td></tr>
 <tr><td>R, Delete</td><td>마우스 아래 박스 지우기</td></tr>
 <tr><td>휠 / 빈 곳 우클릭 드래그</td><td>확대·축소 / 화면 이동</td></tr>
@@ -1179,16 +1180,25 @@ function toPx(b){return{x:(b.cx-b.w/2)*V.W,y:(b.cy-b.h/2)*V.H,w:b.w*V.W,h:b.h*V.
 function redraw(){const W=view.clientWidth,H=view.clientHeight;if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
   const c=cv.getContext('2d');c.fillStyle='#000';c.fillRect(0,0,W,H);if(!V.img)return;
   c.imageSmoothingQuality='high';c.drawImage(V.img,V.ox,V.oy,V.W*V.s,V.H*V.s);
-  const x=cur(),hv=hoverBox();
+  const x=cur(),ca=move&&move.rs?{i:move.i}:cornerAt(),hv=ca?ca.i:hoverBox();
   (x?x.boxes:[]).forEach((b,i)=>{const p=toPx(b),cl=clsOf(b.c);const X=V.ox+p.x*V.s,Y=V.oy+p.y*V.s,w=p.w*V.s,h=p.h*V.s;
     c.save();c.lineWidth=i===hv?3:2;c.strokeStyle=cl.color;if(b.by&&b.by!==ME)c.setLineDash([6,4]);c.strokeRect(X,Y,w,h);c.setLineDash([]);
     c.font='bold 12px sans-serif';const t=(cl.ko||cl.id)+(b.by?' · '+b.by:''),tw=c.measureText(t).width+6,ty=Y<16?Y+h:Y-16;
-    c.fillStyle=cl.color;c.fillRect(X-1,ty,tw,16);c.fillStyle='#000';c.fillText(t,X+2,ty+12);c.restore()});
+    c.fillStyle=cl.color;c.fillRect(X-1,ty,tw,16);c.fillStyle='#000';c.fillText(t,X+2,ty+12);
+    if(i===hv){c.fillStyle=cl.color;c.strokeStyle='#000';c.lineWidth=1;  // corner handles: left-drag one to resize
+      for(const [hx,hy] of [[X,Y],[X+w,Y],[X,Y+h],[X+w,Y+h]]){c.fillRect(hx-4,hy-4,8,8);c.strokeRect(hx-4,hy-4,8,8)}}
+    c.restore()});
   if(drag){const b=norm(drag);c.strokeStyle=(CL[cls]||{}).color||'#fff';c.setLineDash([4,3]);c.lineWidth=2;
     c.strokeRect(V.ox+b.x*V.s,V.oy+b.y*V.s,b.w*V.s,b.h*V.s);c.setLineDash([])}}
 function toImg(e){const r=cv.getBoundingClientRect();return{x:Math.max(0,Math.min(V.W,(e.clientX-r.left-V.ox)/V.s)),y:Math.max(0,Math.min(V.H,(e.clientY-r.top-V.oy)/V.s))}}
 const norm=d=>({x:Math.min(d.a.x,d.b.x),y:Math.min(d.a.y,d.b.y),w:Math.abs(d.b.x-d.a.x),h:Math.abs(d.b.y-d.a.y)});
 let mouse=null;
+// box corner under the mouse (within 8 screen px) -> {i, kx, ky}: kx/ky 0 = left/top corner, 1 = right/bottom
+function cornerAt(){const x=cur();if(!x||!V.img||!mouse)return null;const r=cv.getBoundingClientRect();
+  const mx=mouse.x-r.left,my=mouse.y-r.top;let best=null,bd=8.01;
+  x.boxes.forEach((b,i)=>{const p=toPx(b);for(const kx of [0,1])for(const ky of [0,1]){
+    const d=Math.hypot(V.ox+(p.x+kx*p.w)*V.s-mx,V.oy+(p.y+ky*p.h)*V.s-my);if(d<bd){bd=d;best={i,kx,ky}}}});
+  return best}
 function hoverBox(){const x=cur();if(!x||!V.img||!mouse)return -1;const r=cv.getBoundingClientRect();
   if(mouse.x<r.left||mouse.x>r.right||mouse.y<r.top||mouse.y>r.bottom)return -1;
   const q={x:(mouse.x-r.left-V.ox)/V.s,y:(mouse.y-r.top-V.oy)/V.s};let best=-1,ba=1e18;
@@ -1256,9 +1266,11 @@ function endMove(cancel){const m=move;move=null;pending[m.x.f]--;if(!pending[m.x
   if(cancel||!m.moved){m.x.boxes=m.before;redraw();return}
   const boxes=m.x.boxes.map((b,j)=>j===m.i?{...b,_from:m.i}:b);commit(m.x,boxes,{before:m.before})}
 cv.addEventListener('mousedown',e=>{mouse={x:e.clientX,y:e.clientY};if(!V.img)return;e.preventDefault();
-  // left = always draw a new box; right on a box = move that box; right on empty space (or middle) = pan
+  // left = draw a new box (left on a box corner = resize it); right on a box = move it; right on empty space (or middle) = pan
   const i=e.button===2?hoverBox():-1,x=cur();
-  if(e.button===0)drag={a:toImg(e),b:toImg(e)};
+  const ca=e.button===0?cornerAt():null;
+  if(ca&&x){move={x,i:ca.i,rs:ca,a:toImg(e),before:x.boxes.map(b=>({...b})),moved:false,btn:0};pending[x.f]=(pending[x.f]||0)+1}
+  else if(e.button===0)drag={a:toImg(e),b:toImg(e)};
   else if(i>=0&&x){move={x,i,a:toImg(e),before:x.boxes.map(b=>({...b})),moved:false,btn:e.button};pending[x.f]=(pending[x.f]||0)+1}
   else pan={x:e.clientX,y:e.clientY,ox:V.ox,oy:V.oy,moved:false,btn:e.button}});
 const BIT=[1,4,2];
@@ -1266,6 +1278,12 @@ window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
   if(pan&&!(e.buttons&(BIT[pan.btn]||0))){pan=null;return}   // button released outside the window
   if(drag&&!(e.buttons&1)){drag=null;redraw();return}
   if(move&&!(e.buttons&(BIT[move.btn]||0))){endMove(true);return}
+  if(move&&move.rs){const p=toImg(e),o=move.before[move.i],k=move.rs;
+    if(Math.abs(p.x-move.a.x)*V.s+Math.abs(p.y-move.a.y)*V.s>2)move.moved=true;
+    if(move.moved){const fx=k.kx?o.cx-o.w/2:o.cx+o.w/2,fy=k.ky?o.cy-o.h/2:o.cy+o.h/2,nx=p.x/V.W,ny=p.y/V.H;  // f = the corner that stays
+      let w=Math.abs(nx-fx),h=Math.abs(ny-fy);const mw=2/V.W,mh=2/V.H;
+      const cx=w<mw?fx+(k.kx?mw:-mw)/2:(fx+nx)/2,cy=h<mh?fy+(k.ky?mh:-mh)/2:(fy+ny)/2;w=Math.max(w,mw);h=Math.max(h,mh);
+      move.x.boxes=move.before.map((b,j)=>j===move.i?{...b,cx,cy,w,h}:b);redraw()}return}
   if(move){const p=toImg(e),o=move.before[move.i],dx=(p.x-move.a.x)/V.W,dy=(p.y-move.a.y)/V.H;
     if(Math.abs(dx*V.W*V.s)+Math.abs(dy*V.H*V.s)>3)move.moved=true;
     if(move.moved){const cx=Math.min(1-o.w/2,Math.max(o.w/2,o.cx+dx)),cy=Math.min(1-o.h/2,Math.max(o.h/2,o.cy+dy));
@@ -1273,7 +1291,7 @@ window.addEventListener('mousemove',e=>{mouse={x:e.clientX,y:e.clientY};
   if(drag){drag.b=toImg(e);redraw()}
   else if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.abs(dx)+Math.abs(dy)>3)pan.moved=true;
     if(pan.moved){V.ox=pan.ox+dx;V.oy=pan.oy+dy;redraw()}}
-  else if(V.img&&e.target===cv){cv.style.cursor='crosshair';redraw()}});
+  else if(V.img&&e.target===cv){const ca=cornerAt();cv.style.cursor=ca?(ca.kx===ca.ky?'nwse-resize':'nesw-resize'):'crosshair';redraw()}});
 window.addEventListener('mouseup',e=>{mouse={x:e.clientX,y:e.clientY};  // act on where the click happened
   if(move){endMove(false);return}
   if(drag){const b=norm(drag);drag=null;const x=cur();
